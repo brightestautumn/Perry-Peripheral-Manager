@@ -1,72 +1,107 @@
-# Phantom Air Control (Aether) for Linux
+# Perry — Peripheral Manager for Linux
 
-A native **C++20** peripheral suite (`phantom_core`, `phantom-air-control`, `phantom-air-cli`, and `phantom-air-inputd`) built on a clean multi-device driver framework supporting **mice, keyboards, and gamepads**.
+**Perry** is a lightweight, modular, offline-first peripheral management suite for Linux written in **C++20** and **Qt6** with a **Material 3 Expressive** interface.
 
-First-party hardware support ships out of the box for **EvoFox Phantom Air** (`30fa:1440` wired Instant A825 and `30fa:1441 / 1442 / 1450 / 1540 / 1040` wireless/S203 variants), verified against official Windows USB captures (`Gaming Mouse 3.0.exe`).
+Instead of hardcoding everything around a single mouse or bundling bloated vendor bloatware, Perry separates the core manager from hardware device drivers and follows one central principle:
 
-## Key Features
+> **The physical device is the interface.**  
+> Select physical inputs directly on layered SVG device artwork, configure capability-driven workspaces, and install only the peripheral modules you actually own.
 
-- **Extensible Multi-Device Architecture (`DeviceSpec` + `IDeviceDriver` + `DeviceRegistry`)**:
-  - Clean separation between declarative device capabilities (`Mouse`, `Keyboard`, `Gamepad`), protocol serialization, transport backends, and Qt6 Material Expressive UI.
-  - Ready for contributors to add new mice, keyboards, and gamepads (see [docs/adding_a_device.md](docs/adding_a_device.md)).
-- **Tap-to-Popup Key Remapping**:
-  - Interactive device canvas stays **calm and static** outside the Lighting page.
-  - No button selected by default; tap any control on the device preview to open a floating **Material Expressive** remap popup (`KeyRemapPopup`), and tap outside or press `Esc` to close and unfocus.
-  - Native onboard actions plus Linux `evdev`/`uinput` host service (`phantom-air-inputd`) actions: arbitrary key chords (`chord:CTRL+SHIFT+T`), sequences (`seq:A,B,ENTER`), media keys, precision DPI hold (`0.25x`), scroll multiplier (`1–10x`), rapid-fire, and macros.
-- **Accurate Windows-Parity RGB Lighting**:
-  - Hardware-exact EEPROM serialization matching official Windows captures (`Cycle Breathing`, `Static Color`, `DPI Static`, `DPI Breathing`, `Flowing Water`, `Mono Water`, `Comet`, `Neon`, `Ambilight`, `Flicker`, `Star Trek`, `Ripple`, `Enraptured`, `Button Response`, `LED Off`).
-  - **Discrete Hardware Color Picker**: Presents the exact 4-bit per-channel swatches (`0..15` R/G/B steps) supported by the Instant A825/S203 controller instead of unfaithful continuous colors, adapting to 24-bit RGB for future devices.
-  - **7-Slot Custom Palette & Controls**: Configure custom colors `1..7` with per-slot checkboxes (`0x001D` bitmask), Clockwise / Counter-CW / Two-way / Overwrite directions, Symmetry, Speed (`0–5`), and Brightness (`0–7`).
-  - **Interactive Button Response**: When `Button Response` (`Reactive`) mode is active on the Lighting page, callouts display Material Expressive toggle indicators and tapping buttons on the mouse preview includes or excludes them from live hardware click flashes.
-- **Performance & Sensor Tuning**:
-  - 6 independent DPI stages with enable toggles, custom indicator colors, and sensor-aware steps (`Instant A825` wired `600–12,800 DPI`, `Instant S203` wireless `200–12,800 DPI`).
-  - Real `125 / 250 / 500 / 1000 Hz` USB polling rates, hardware Double-Click Timer (`0x001A`, `8–300 ms`), Rapid-Fire interval (`0x07 0x17`, `10–1000 ms`), and Wheel Scroll speed (`1–10x`).
-- **Hardware Safety**:
-  - Sparse EEPROM diffing, atomic config & `hardware-backup.json` snapshots, readback verification, button health probe (`probe-buttons`), and official 89-transaction factory baseline reset (`baseline-reset`).
+---
 
-## Cross-Distro Build Dependencies
+## Architecture & Repositories
+
+Perry uses a decoupled, zero-default-modules architecture:
+
+- **Core Manager (`Perry-Peripheral-Manager`)** — Owns the application shell (`Home`, `Extensions`, `Settings`), Material 3 Expressive design system (`libperry_ui`), interactive layered SVG canvas, global profiles & color presets, macro studio, host input daemon (`perry-inputd`), startup log viewer, offline backup/restore, and the Qt-free C++20 module SDK (`libperry_sdk`). **Zero device modules are installed by default.**
+- **External Modules (`Perry-Modules`)** — Maintained completely separately with one self-contained directory per device (`Perry-Modules/<device-name>/`). Users can install local module directories offline or browse remote indexes on demand.
+
+### Built Targets
+
+| Component | Purpose |
+|---|---|
+| `perry` | Qt6 Material 3 Expressive desktop application |
+| `libperry_sdk` (`Perry::SDK`) | Pure C++20 SDK, capability facets (`Controls`, `Lighting`, `Performance`, `Macros`, `Device`), HID/transport abstractions, storage, and logging |
+| `libperry_ui` (`Perry::UI`) | Reusable Material 3 Expressive UI library, custom color wheel, Material icons, and SVG canvas engine |
+| `perry-modctl` | CLI utility to `install`, `validate`, `list`, `remove`, `sync-udev`, `backup`, `restore`, `init`, and `simulate` modules |
+| `perry-inputd` | Linux `evdev` / `uinput` host service executing desktop shortcuts, sequences, and host-side macros |
+
+---
+
+## Highlights
+
+- **Zero Built-in Bloat, Offline-First:** Running installed modules, switching profiles, editing DPI/lighting, recording macros, viewing startup logs, and exporting/restoring backups work **100% offline**. Internet access is only used when you explicitly search an online module catalog or check for updates (unless a third-party module itself declares `"requires_internet": true`).
+- **Capability-Driven Workspace:** By default, the navigation rail shows **Home**, **Extensions**, and **Settings**. When you open a peripheral, Perry builds the device workspace (**Controls**, **Lighting**, **Perf**, **Macros**, **Device**) strictly from the capabilities exposed by that module.
+- **Interactive SVG Device Stage:** Layered SVG illustrations highlight exact physical elements on hover/tap with collision-free callout pills, variant shell finishes, and hardware-accurate lighting previews.
+- **Multi-Peripheral Support & `keyd` Boundary:** Built around unified facets for **mice, keyboards, gamepads, and headsets**. System-level keyboard remapping is intentionally out of scope (handled externally via [`keyd`](https://github.com/rvaiya/keyd)).
+- **Appearance, Logs & Portable Backups:** Categorized Settings menu with dynamic Material 3 palettes, density options, live runtime logs since startup, and single-file JSON backup/restore covering every installed module.
+
+---
+
+## Dependencies
+
+CMake (`>= 3.22`), Ninja, C++20 compiler, `nlohmann_json`, Qt6 (`Widgets`, `Svg`, `Network`), `GTest` (for unit tests), and Linux kernel headers (`uinput`/`hidraw`):
 
 | Distro | Packages |
 |---|---|
-| **Arch / Manjaro / CachyOS** | `base-devel cmake ninja nlohmann-json qt6-base qt6-svg gtest linux-api-headers` |
-| **Debian / Ubuntu / Pop!_OS / Mint** | `build-essential cmake ninja-build nlohmann-json3-dev qt6-base-dev qt6-svg-dev libgtest-dev linux-libc-dev` |
-| **Fedora / RHEL / Nobara** | `gcc-c++ cmake ninja-build nlohmann-json-devel qt6-qtbase-devel qt6-qtsvg-devel gtest-devel kernel-headers` |
+| **Arch / CachyOS / Manjaro** | `base-devel cmake ninja nlohmann-json qt6-base qt6-svg gtest linux-api-headers` |
+| **Debian / Ubuntu / Pop!_OS** | `build-essential cmake ninja-build nlohmann-json3-dev qt6-base-dev qt6-svg-dev libgtest-dev linux-libc-dev` |
+| **Fedora / Nobara** | `gcc-c++ cmake ninja-build nlohmann-json-devel qt6-qtbase-devel qt6-qtsvg-devel gtest-devel kernel-headers` |
 | **openSUSE Tumbleweed / Leap** | `gcc-c++ cmake ninja nlohmann_json-devel qt6-widgets-devel qt6-svg-devel gtest linux-glibc-devel` |
 
-## Build, Test & Run
+---
+
+## Build, Test & Install
 
 ```bash
-make build
-make test
-./build/phantom-air-control --simulate   # offline preview without hardware
+# Configure and build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build -j
+
+# Run SDK & core test suites
+ctest --test-dir build --output-on-failure
+
+# Install locally to ~/.local/bin and ~/.local/lib
+cmake --install build --prefix "$HOME/.local"
 ```
 
-## CLI Usage
+Launch Perry:
 
 ```bash
-./build/phantom-air-cli list
-./build/phantom-air-cli doctor
-./build/phantom-air-cli status
-./build/phantom-air-cli probe-buttons
-./build/phantom-air-cli apply --profile 1
-./build/phantom-air-cli pull-from-device
-./build/phantom-air-cli set-lighting single_static --color '#00bbff' --brightness 6
-./build/phantom-air-cli set-lighting reactive --react-mask 7 --brightness 6
-./build/phantom-air-cli baseline-reset --yes
+perry
+# Or launch against a module offline using the built-in simulator:
+perry --simulate --open <module-id>
 ```
 
-## Install
+Available CLI options for `perry`:
+- `--simulate` — force simulated transport without hardware
+- `--modules-dir <path>` — scan an additional module directory
+- `--open <module-id>` — open directly into a module workspace
+- `--shell-tab <0|1|2>` — open directly to `Home` (`0`), `Extensions` (`1`), or `Settings` (`2`)
+- `--tab <controls|lighting|perf|macros|device>` — jump to a workspace tab
+
+---
+
+## Managing & Building Modules (`perry-modctl`)
+
+Modules live independently under `~/.local/share/perry/modules/<device-name>/` (or `/usr/lib/perry/modules/<device-name>/`). You can install them from the **Extensions** tab in the UI or via `perry-modctl`:
 
 ```bash
-./scripts/install.sh
+perry-modctl list                        # List installed modules
+perry-modctl validate <module-dir>       # Verify manifest.json and SDK ABI
+perry-modctl install <module-dir>        # Install local module offline
+perry-modctl sync-udev                   # Generate udev rules for installed modules
+perry-modctl init <dir> --category mouse # Scaffold a new Perry-Modules/<device-name> skeleton
+perry-modctl simulate <module-dir>       # Preview module in Perry simulator
+perry-modctl backup backup.json          # Export offline preferences, profiles & macros
+perry-modctl restore backup.json         # Restore saved backup bundle
 ```
 
-Installs binaries (`phantom-air-control`, `phantom-air-cli`, `phantom-air-inputd`), desktop entries, generated systemd user service (`phantom-air-input.service` matching your install prefix), and cross-distro udev rules (`60-phantom-air.rules` in `/usr/lib/udev/rules.d`, `/lib/udev/rules.d`, or `/etc/udev/rules.d`).
+---
 
-## Contributing & Architecture
+## Documentation
 
-- [CONTRIBUTING.md](CONTRIBUTING.md)
-- [docs/architecture.md](docs/architecture.md)
-- [docs/adding_a_device.md](docs/adding_a_device.md)
-- [docs/PROTOCOL.md](docs/PROTOCOL.md)
-- [docs/SUPPORT.md](docs/SUPPORT.md)
+- [Module User & Developer Guide (`docs/MODULES.md`)](docs/MODULES.md)
+- [Architecture Overview (`docs/architecture.md`)](docs/architecture.md)
+- [Adding a Device Driver (`docs/adding_a_device.md`)](docs/adding_a_device.md)
+- [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)
