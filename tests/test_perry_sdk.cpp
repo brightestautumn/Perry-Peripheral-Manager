@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "perry_sdk/input_codes.hpp"
 #include "perry_sdk/input_rules.hpp"
 #include "perry_sdk/log.hpp"
 #include "perry_sdk/module_loader.hpp"
@@ -154,4 +155,18 @@ TEST(PerrySdkTransport, MatchesMultiCollectionVendorUsagePage) {
     perry::sdk::UsbMatchRule wrong_page = vendor_rule;
     wrong_page.usage_page = 0xFF99;
     EXPECT_FALSE(dev.matches(wrong_page));
+}
+
+TEST(PerrySdkInputCodes, ResolvesKeysAndChords) {
+    EXPECT_TRUE(perry::sdk::resolve_input_code("KEY_A").has_value());
+    EXPECT_TRUE(perry::sdk::resolve_input_code("btn_side").has_value());
+    auto chord = perry::sdk::parse_keyboard_action("chord:CTRL+SHIFT+T");
+    ASSERT_TRUE(chord.has_value());
+    EXPECT_FALSE(chord->is_sequence);
+    EXPECT_EQ(chord->codes.size(), 3U);
+
+    auto seq = perry::sdk::parse_keyboard_action("seq:A,B,ENTER");
+    ASSERT_TRUE(seq.has_value());
+    EXPECT_TRUE(seq->is_sequence);
+    EXPECT_EQ(seq->codes.size(), 3U);
 }

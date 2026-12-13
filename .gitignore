@@ -1,12 +1,11 @@
 build/
+CMakeFiles/
+CMakeCache.txt
 dist/
 compile_commands.json
 *.log
 .cache/
 ./Modules
-# Private handoff notes
-context.md
 
-# Decompiled vendor code is kept local-only (copyright)
-fixtures/vendor-capture/*.asm
-CMakeFiles/
+# Local working notes
+context.md

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.perry.Manager</id>
+  <name>Perry</name>
+  <summary>Modular offline-first Linux peripheral manager</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Perry is a modular, capability-driven Linux peripheral manager with zero built-in device bloat. Install external device modules for mice, keyboards, gamepads, and headsets to configure controls, RGB lighting, performance calibration, macros, and hardware diagnostics offline.</p>
+  </description>
+  <launchable type="desktop-id">io.github.perry.Manager.desktop</launchable>
+  <provides>
+    <binary>perry</binary>
+    <binary>perry-modctl</binary>
+    <binary>perry-inputd</binary>
+  </provides>
+  <categories>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <developer id="io.github.brightestautumn"><name>Autumn</name></developer>
+  <releases><release version="1.0.0" date="2026-12-13"/></releases>
+</component>

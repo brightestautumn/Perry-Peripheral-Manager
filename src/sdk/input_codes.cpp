@@ -1,11 +1,10 @@
-#include "phantom_air/input_codes.hpp"
+#include "perry_sdk/input_codes.hpp"
 
-#include <algorithm>
 #include <cctype>
 #include <linux/input-event-codes.h>
 #include <unordered_map>
 
-namespace phantom_air {
+namespace perry::sdk {
 
 namespace {
 
@@ -86,7 +85,6 @@ const std::unordered_map<std::string, int>& code_lookup_map() {
         for (const auto& entry : kCodeTable) {
             (*m)[entry.name] = entry.code;
         }
-        // Friendly aliases
         (*m)["KEY_CTRL"] = KEY_LEFTCTRL;
         (*m)["KEY_LCTRL"] = KEY_LEFTCTRL;
         (*m)["KEY_RCTRL"] = KEY_RIGHTCTRL;
@@ -160,7 +158,6 @@ std::optional<int> resolve_input_code(std::string_view name) {
     if (auto it = map.find(norm); it != map.end()) {
         return it->second;
     }
-    // Check mouse button aliases if user typed "mouse_left" or "side"
     if (norm.rfind("KEY_", 0) == 0) {
         std::string btn = "BTN_" + norm.substr(4);
         if (auto it = map.find(btn); it != map.end()) {
@@ -235,4 +232,4 @@ const std::vector<std::string>& common_mouse_button_names() {
     return names;
 }
 
-}  // namespace phantom_air
+}  // namespace perry::sdk

@@ -101,7 +101,6 @@ perry-modctl restore backup.json         # Restore saved backup bundle
 
 ## Documentation
 
+- [Architecture & Directory Guide (`ARCHITECTURE.md`)](ARCHITECTURE.md)
 - [Module User & Developer Guide (`docs/MODULES.md`)](docs/MODULES.md)
-- [Architecture Overview (`docs/architecture.md`)](docs/architecture.md)
-- [Adding a Device Driver (`docs/adding_a_device.md`)](docs/adding_a_device.md)
 - [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)

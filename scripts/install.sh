@@ -10,7 +10,7 @@ cmake --build "$build_dir"
 cmake --install "$build_dir" --prefix "$prefix"
 
 mkdir -p "$HOME/.config/systemd/user"
-install -Dm644 "$build_dir/phantom-air-input.service" "$HOME/.config/systemd/user/phantom-air-input.service"
+install -Dm644 "$build_dir/perry-input.service" "$HOME/.config/systemd/user/perry-input.service"
 
 if [ -d /usr/lib/udev/rules.d ]; then
   udev_dir="/usr/lib/udev/rules.d"
@@ -21,11 +21,10 @@ else
 fi
 
 echo
-echo "Installing udev rules to $udev_dir/60-phantom-air.rules (grants your desktop session HID/evdev access)."
-sudo install -Dm644 "$project_dir/data/60-phantom-air.rules" "$udev_dir/60-phantom-air.rules"
+echo "Installing base uinput rule to $udev_dir/60-perry-uinput.rules (module HID rules can be synced via perry-modctl sync-udev)."
+sudo install -Dm644 "$project_dir/data/60-perry-uinput.rules" "$udev_dir/60-perry-uinput.rules"
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw || true
-sudo udevadm trigger --subsystem-match=input || true
+sudo udevadm trigger --subsystem-match=misc || true
 
 if [ ! -e /dev/uinput ] && command -v modprobe >/dev/null 2>&1; then
   sudo modprobe uinput || true
@@ -33,9 +32,9 @@ fi
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable --now phantom-air-input.service >/dev/null 2>&1 || true
+  systemctl --user enable --now perry-input.service >/dev/null 2>&1 || true
 fi
 
 echo
-echo "Installed Phantom Air Control to $prefix/bin."
-echo "Make sure $prefix/bin is in your PATH, then replug the device once and run 'phantom-air-control'."
+echo "Installed Perry to $prefix/bin."
+echo "Make sure $prefix/bin is in your PATH, then launch 'perry' or install modules via Extensions / 'perry-modctl install <dir>'."

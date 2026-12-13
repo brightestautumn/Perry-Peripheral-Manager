@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include "phantom_air/input_codes.hpp"
+#include "perry_sdk/input_codes.hpp"
 #include "perry_sdk/input_rules.hpp"
 #include "perry_sdk/log.hpp"
 
@@ -83,7 +83,7 @@ void execute_macro(int ufd, const perry::sdk::MacroDef& macro) {
                 int delta = std::atoi(step.value.c_str());
                 emit_event(ufd, EV_REL, REL_WHEEL, delta);
                 sync_event(ufd);
-            } else if (auto code = phantom_air::resolve_input_code(step.value)) {
+            } else if (auto code = perry::sdk::resolve_input_code(step.value)) {
                 int val = (step.kind == "key_down" || step.kind == "mouse_down") ? 1 : 0;
                 emit_event(ufd, EV_KEY, static_cast<std::uint16_t>(*code), val);
                 sync_event(ufd);
@@ -107,7 +107,7 @@ void execute_rule_action(int ufd,
         return;
     }
     if (rule.target_kind == "keyboard" || rule.target_kind == "media") {
-        if (auto parsed = phantom_air::parse_keyboard_action(rule.target_action)) {
+        if (auto parsed = perry::sdk::parse_keyboard_action(rule.target_action)) {
             if (parsed->is_sequence) {
                 if (press_value == 1) {
                     for (int code : parsed->codes) {
@@ -128,7 +128,7 @@ void execute_rule_action(int ufd,
         return;
     }
     if (rule.target_kind == "mouse") {
-        if (auto code = phantom_air::resolve_input_code(rule.target_action)) {
+        if (auto code = perry::sdk::resolve_input_code(rule.target_action)) {
             emit_event(ufd, EV_KEY, static_cast<std::uint16_t>(*code), press_value);
             sync_event(ufd);
         }

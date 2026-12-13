@@ -1,0 +1,4 @@
+# Base uinput permission for Perry's virtual input injector (perry-inputd).
+# Hardware-specific hidraw/evdev udev rules for installed peripheral modules
+# are generated on demand via: perry-modctl sync-udev
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", MODE="0660", TAG+="uaccess"
