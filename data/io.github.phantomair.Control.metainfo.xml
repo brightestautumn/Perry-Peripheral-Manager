@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.phantomair.Control</id>
+  <name>Aether</name>
+  <summary>Material You controller for Instant A825 wired &amp; S203 wireless gaming mice</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>A Material You Linux control center for profiles, button remapping, hardware DPI stages, polling rate, two-bulb lighting effects, custom color sequences, and macros on EvoFox Phantom Air wired (Instant A825) and wireless (Instant S203) mice.</p>
+  </description>
+  <launchable type="desktop-id">io.github.phantomair.Control.desktop</launchable>
+  <provides><binary>phantom-air-control</binary></provides>
+  <categories><category>Settings</category><category>HardwareSettings</category></categories>
+  <content_rating type="oars-1.1"/>
+  <developer id="io.github.phantomair"><name>Aether / Phantom Air Linux contributors</name></developer>
+  <releases><release version="0.4.0" date="2026-11-27"/></releases>
+</component>

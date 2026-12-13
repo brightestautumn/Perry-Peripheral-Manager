@@ -1,0 +1,12 @@
+[Unit]
+Description=Aether Peripheral Linux native input service
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/phantom-air-inputd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

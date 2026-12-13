@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ nlohmann-json3-dev libgtest-dev qt6-base-dev
+      - name: Configure and build
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Compile
+        run: cmake --build build
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Stage Linux archive
+        run: |
+          mkdir -p dist/phantom-air-control-linux-x86_64
+          cmake --install build --prefix "$PWD/dist/phantom-air-control-linux-x86_64/usr"
+          cp data/60-phantom-air.rules LICENSE dist/phantom-air-control-linux-x86_64/
+          tar -czf dist/phantom-air-control-${{ github.ref_name }}-linux-x86_64.tar.gz -C dist phantom-air-control-linux-x86_64
+          rm -rf dist/phantom-air-control-linux-x86_64
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: phantom-air-control-${{ github.ref_name }}-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
