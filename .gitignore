@@ -1,11 +1,9 @@
-build/
-CMakeFiles/
-CMakeCache.txt
-dist/
-compile_commands.json
-*.log
+/target
+/build
+/dist
 .cache/
-./Modules
-
-# Local working notes
-context.md
+scratch/
+*.tmp
+*.tmp-*
+*.log
+.DS_Store

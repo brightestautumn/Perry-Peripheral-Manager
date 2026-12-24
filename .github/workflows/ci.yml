@@ -8,16 +8,15 @@ on:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ nlohmann-json3-dev libgtest-dev qt6-base-dev qt6-svg-dev
-      - name: Configure and build
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-      - name: Compile
-        run: cmake --build build
-      - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
+          sudo apt-get install -y libudev-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit & sandbox tests
+        run: cargo test --workspace
+      - name: Build release workspace
+        run: cargo build --release --workspace

@@ -14,28 +14,35 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ nlohmann-json3-dev libgtest-dev qt6-base-dev qt6-svg-dev
-      - name: Configure and build
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-      - name: Compile
-        run: cmake --build build
-      - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
-      - name: Stage Linux archive
-        run: |
-          mkdir -p dist/perry-linux-x86_64/usr
-          cmake --install build --prefix "$PWD/dist/perry-linux-x86_64/usr"
-          cp data/60-perry-uinput.rules README.md dist/perry-linux-x86_64/
-          tar -czf dist/perry-${{ github.ref_name }}-linux-x86_64.tar.gz -C dist perry-linux-x86_64
-          rm -rf dist/perry-linux-x86_64
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          sudo apt-get install -y libudev-dev libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libgl1-mesa-dev pkg-config file
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit & sandbox tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package tarball & standalone module host
+        run: ./scripts/package-tarball.sh --no-build --version="${{ github.ref_name }}"
+      - name: Package AppImage
+        run: ./scripts/package-appimage.sh --no-build --fetch-tool
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: perry-${{ github.ref_name }}-x86_64
           path: |
             dist/*.tar.gz
+            dist/*.AppImage
+            dist/perry-module-host-linux-x86_64
+            dist/SHA256SUMS
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.AppImage
+            dist/perry-module-host-linux-x86_64
             dist/SHA256SUMS

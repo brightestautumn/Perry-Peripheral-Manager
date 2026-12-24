@@ -19,6 +19,6 @@
     <category>HardwareSettings</category>
   </categories>
   <content_rating type="oars-1.1"/>
-  <developer id="io.github.brightestautumn"><name>Autumn</name></developer>
+  <developer id="io.github.brightestautumn"><name>brightestautumn</name></developer>
   <releases><release version="1.0.0" date="2026-12-13"/></releases>
 </component>
