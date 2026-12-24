@@ -4,13 +4,16 @@ set -euo pipefail
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 do_build=1
 fetch_tool=0
+version="$(awk -F'"' '/^version = /{print $2; exit}' "$project_dir/Cargo.toml" || true)"
+version="${version:-1.0.0}"
 
 for arg in "$@"; do
   case "$arg" in
     --no-build) do_build=0 ;;
     --fetch-tool) fetch_tool=1 ;;
+    --version=*) version="${arg#*=}" ;;
     -h|--help)
-      echo "Usage: $0 [--no-build] [--fetch-tool]"
+      echo "Usage: $0 [--no-build] [--fetch-tool] [--version=vX.Y.Z]"
       exit 0
       ;;
     *)
@@ -19,6 +22,11 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+case "$version" in
+  v*) tag="$version" ;;
+  *) tag="v$version" ;;
+esac
 
 if [ "$do_build" -eq 1 ]; then
   cargo build --manifest-path "$project_dir/Cargo.toml" --release --workspace
@@ -43,7 +51,7 @@ fi
 
 dist_dir="$project_dir/dist"
 appdir="$dist_dir/Perry.AppDir"
-out="$dist_dir/Perry-linux-x86_64.AppImage"
+out="$dist_dir/Perry-${tag}-linux-x86_64.AppImage"
 
 rm -rf "$appdir" "$out"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/metainfo"
@@ -75,5 +83,5 @@ chmod +x "$appdir/AppRun"
 
 ARCH=x86_64 "$tool" --appimage-extract-and-run "$appdir" "$out" 2>/dev/null || ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "$appdir" "$out"
 rm -rf "$appdir"
-(cd "$dist_dir" && sha256sum *.tar.gz *.AppImage perry-module-host-linux-x86_64 2>/dev/null > SHA256SUMS || true)
+(cd "$dist_dir" && sha256sum *.tar.gz *.AppImage perry-module-host-*-linux-x86_64 2>/dev/null > SHA256SUMS || true)
 echo "Created $out"

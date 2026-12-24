@@ -41,7 +41,7 @@ install -Dm755 "$project_dir/target/release/perry" "$stage/bin/perry"
 install -Dm755 "$project_dir/target/release/perry-module-host" "$stage/bin/perry-module-host"
 install -Dm755 "$project_dir/target/release/perry-modctl" "$stage/bin/perry-modctl"
 install -Dm755 "$project_dir/target/release/perry-inputd" "$stage/bin/perry-inputd"
-install -Dm755 "$project_dir/target/release/perry-module-host" "$dist_dir/perry-module-host-linux-x86_64"
+install -Dm755 "$project_dir/target/release/perry-module-host" "$dist_dir/perry-module-host-${tag}-linux-x86_64"
 
 install -Dm644 "$project_dir/data/io.github.perry.Manager.desktop" "$stage/share/applications/io.github.perry.Manager.desktop"
 install -Dm644 "$project_dir/data/io.github.perry.Manager.metainfo.xml" "$stage/share/metainfo/io.github.perry.Manager.metainfo.xml"
@@ -114,5 +114,5 @@ chmod +x "$stage/install.sh"
 
 tar -czf "$dist_dir/${pkg_name}.tar.gz" -C "$dist_dir" "$pkg_name"
 rm -rf "$stage"
-(cd "$dist_dir" && sha256sum *.tar.gz *.AppImage perry-module-host-linux-x86_64 2>/dev/null > SHA256SUMS || true)
+(cd "$dist_dir" && sha256sum *.tar.gz *.AppImage perry-module-host-*-linux-x86_64 2>/dev/null > SHA256SUMS || true)
 echo "Created $dist_dir/${pkg_name}.tar.gz"
