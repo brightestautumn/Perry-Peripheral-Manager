@@ -589,7 +589,12 @@ pub fn show_modules_page(
     }
     let mut action = None;
     let cards = ctrl.module_cards();
-    let local_dir = ctrl.user_modules_dir().display().to_string();
+    let local_dir_raw = ctrl.user_modules_dir().display().to_string();
+    let local_dir = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .and_then(|h| local_dir_raw.strip_prefix(&h).map(|rest| format!("~{rest}")))
+        .unwrap_or(local_dir_raw);
     let repo_url = if ctrl.prefs.catalog_url.trim().is_empty() {
         "Not configured".to_string()
     } else {

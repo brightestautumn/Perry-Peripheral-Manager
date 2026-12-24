@@ -20,6 +20,20 @@ Instead of bundling vendor bloat or hardcoding hardware drivers into the app, Pe
 
 ---
 
+## Screenshots
+
+| Devices | Modules |
+| :---: | :---: |
+| ![Devices](screenshots/home.png) | ![Modules](screenshots/modules.png) |
+| **Browse Modules** | **Settings** |
+| ![Browse Modules](screenshots/browse.png) | ![Settings](screenshots/settings.png) |
+| **Controls** | **Lighting** |
+| ![Controls](screenshots/controls.png) | ![Lighting](screenshots/lighting.png) |
+| **Performance** | **Device** |
+| ![Performance](screenshots/performance.png) | ![Device](screenshots/device.png) |
+
+---
+
 ## How It Works
 
 1. **Discovery (`libudev` + `manifest.json`):** Perry monitors USB/HID hotplug events using `libudev` and matches attached devices strictly against installed module manifests in `$XDG_DATA_HOME/perry/modules` or `/usr/lib/perry/modules`. Nothing is hardcoded into core.
