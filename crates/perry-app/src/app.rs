@@ -6,10 +6,10 @@ use crate::perf_macros_device::{
 };
 use crate::shell_pages::{
     ModulesAction, ModulesUiState, HomeAction, SettingsUiState, UpdateCheckState,
-    fetch_catalog, poll_catalog, poll_catalog_install, poll_update_check, show_modules_page, show_home_page,
-    show_settings_page,
+    fetch_catalog, poll_catalog, poll_catalog_install, poll_catalog_thumbs, poll_update_check,
+    show_home_page, show_modules_page, show_settings_page,
 };
-use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, ViewportCommand, pos2, vec2};
+use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, pos2, vec2};
 use perry_sdk::{ConnectionStatus, DeviceTabId, DiagnosticReport, ProfileStorageKind};
 use perry_ui::{
     AppTheme, ArtworkCache, ColorPalette, ColorWheelCache, IconKind, M3BadgeTone, M3ButtonSize,
@@ -126,11 +126,12 @@ pub struct PerryApp {
     snapshot_frames_rendered: u32,
     snapshot_requested: bool,
     snapshot_done: Arc<AtomicBool>,
+    pub clear_color: egui::Color32,
 }
 
 impl PerryApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: AppLaunchOptions) -> Self {
-        install_fonts(&cc.egui_ctx);
+    pub fn new(egui_ctx: &egui::Context, opts: AppLaunchOptions) -> Self {
+        install_fonts(egui_ctx);
         let mut controller = AppController::new(opts.simulate, opts.extra_modules_dirs);
 
         let theme_str = opts
@@ -146,16 +147,17 @@ impl PerryApp {
         let compact_density = controller.prefs.density.eq_ignore_ascii_case("compact");
         let animations = controller.prefs.animations && opts.snapshot_path.is_none();
 
-        let sys_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+        let sys_dark = egui_ctx.system_theme() == Some(egui::Theme::Dark);
         let theme = PerryTheme::resolve(current_palette, current_theme, sys_dark, compact_density, animations);
-        apply_m3_theme(&cc.egui_ctx, &theme.colors, theme.density.compact, theme.animations);
-        set_motion_enabled(&cc.egui_ctx, theme.animations);
+        apply_m3_theme(egui_ctx, &theme.colors, theme.density.compact, theme.animations);
+        set_motion_enabled(egui_ctx, theme.animations);
 
         let mut modules_ui = ModulesUiState::default();
         let shell_tab = match opts.shell_tab.as_deref().unwrap_or("home").to_ascii_lowercase().as_str() {
             "modules" | "mod" => ShellTab::Modules,
             "browse" => {
                 modules_ui.browsing_catalog = true;
+                fetch_catalog(&mut controller, &mut modules_ui);
                 ShellTab::Modules
             }
             "settings" => ShellTab::Settings,
@@ -221,6 +223,7 @@ impl PerryApp {
             snapshot_frames_rendered: 0,
             snapshot_requested: false,
             snapshot_done: Arc::new(AtomicBool::new(false)),
+            clear_color: theme.colors.surface,
         }
     }
 
@@ -292,43 +295,39 @@ impl PerryApp {
     }
 
     fn handle_snapshot(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.snapshot_path.clone() else {
-            return;
-        };
-        if self.snapshot_done.load(Ordering::Acquire) {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if self.snapshot_path.is_none() || self.snapshot_done.load(Ordering::Acquire) {
             return;
         }
         self.snapshot_frames_rendered += 1;
-        if self.controller.is_opening_workspace() && self.snapshot_frames_rendered < 90 {
+        if (self.controller.is_opening_workspace()
+            || self.modules_ui.catalog_loading
+            || self.modules_ui.has_pending_thumbs())
+            && self.snapshot_frames_rendered < 120
+        {
             ctx.request_repaint_after(Duration::from_millis(25));
             return;
         }
-        if self.snapshot_frames_rendered >= 4 && !self.snapshot_requested {
+        if self.snapshot_frames_rendered >= 4 {
             self.snapshot_requested = true;
-            let done = self.snapshot_done.clone();
-            let ctx_cb = ctx.clone();
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(
-                egui::ScreenshotCallback::new(move |image| {
-                    let [w, h] = image.resolution();
-                    let mut raw = Vec::with_capacity(w * h * 4);
-                    for px in image.pixels() {
-                        raw.extend_from_slice(&px.to_array());
-                    }
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
-                        if let Err(e) = buf.save(&target) {
-                            eprintln!("Failed saving snapshot: {e}");
-                        }
-                    }
-                    done.store(true, Ordering::Release);
-                    ctx_cb.request_repaint();
-                }),
-            ));
         }
         ctx.request_repaint();
+    }
+
+    pub fn take_snapshot_target(&mut self) -> Option<PathBuf> {
+        if self.snapshot_requested && !self.snapshot_done.load(Ordering::Acquire) {
+            self.snapshot_requested = false;
+            self.snapshot_path.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_snapshot_done(&self) {
+        self.snapshot_done.store(true, Ordering::Release);
+    }
+
+    pub fn should_close(&self) -> bool {
+        self.snapshot_done.load(Ordering::Acquire)
     }
 
     fn any_modal_open(&self) -> bool {
@@ -425,11 +424,11 @@ impl PerryApp {
             }
         }
 
-        // 2. Add Module (2-tab dialog: Repository | Local Folder)
+        // 2. Add Source (2-tab dialog: Repository | Local Folder)
         if self.show_add_mod_modal {
             let mut dismiss = false;
             let (scrim, ()) = m3_dialog(ctx, Id::unique("dlg_add_mod"), 460.0, anim_t, cs, |ui| {
-                ui.label(egui::RichText::new("Add Module").font(dm.ty.headline_small()).color(cs.on_surface));
+                ui.label(egui::RichText::new("Add Source").font(dm.ty.headline_small()).color(cs.on_surface));
                 ui.add_space(14.0);
                 if let Some(p) = m3_connected_button_group(
                     ui,
@@ -910,8 +909,8 @@ impl PerryApp {
     }
 }
 
-impl eframe::App for PerryApp {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+impl PerryApp {
+    pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // Track :focus-visible mode strictly: true on keyboard navigation, false on pointer click.
         let mut saw_pointer_press = false;
         let mut saw_nav_key = false;
@@ -1002,6 +1001,7 @@ impl eframe::App for PerryApp {
             self.perf_ui.auto_focus_hex = false;
             self.pending_focus_first_page_item = false;
             perry_ui::set_active_slider_edit(ctx, None);
+            perry_ui::clear_last_scrolled_focus(ctx);
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -1012,7 +1012,7 @@ impl eframe::App for PerryApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.controller.tick() {
             ctx.request_repaint();
@@ -1024,6 +1024,9 @@ impl eframe::App for PerryApp {
             || self.modules_ui.installing_id.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if poll_catalog_thumbs(&mut self.modules_ui) {
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
         if poll_update_check(&mut self.settings_ui)
             || matches!(self.settings_ui.update_state, UpdateCheckState::Checking)
@@ -1044,6 +1047,7 @@ impl eframe::App for PerryApp {
         let anim_on = self.controller.prefs.animations && self.snapshot_path.is_none();
         let theme = PerryTheme::resolve(self.current_palette, self.current_theme, sys_dark, self.compact_density, anim_on);
         let cs = theme.colors;
+        self.clear_color = cs.surface;
         let dm = theme.density;
         set_motion_enabled(&ctx, anim_on);
 

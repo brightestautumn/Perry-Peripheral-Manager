@@ -884,42 +884,75 @@ pub fn show_lighting_tab(
                     ui.painter().circle_stroke(sw_r.center(), 9.0, Stroke::new(1.0, cs.outline_variant));
                     ui.add_space(6.0);
                     ui.spacing_mut().interact_size.y = 0.0;
-                    let hex_resp = ui.add_sized(
-                        vec2(96.0, 26.0),
-                        egui::TextEdit::singleline(&mut ui_st.hex_input)
-                            .frame(egui::Frame::NONE)
-                            .font(dm.ty.mono_medium())
-                            .text_color(if hex_valid { cs.on_surface } else { cs.error })
-                            .hint_text("#FF0000")
-                            .char_limit(7),
-                    );
-                    hex_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::TextInput,
-                            ui.is_enabled(),
-                            "Hex color code",
-                        )
-                    });
-                    if hex_resp.changed() {
-                        if let Some(parsed) = parse_hex_color(&ui_st.hex_input) {
-                            let hex = format_hex_color(parsed);
-                            ui_st.hex_synced_from = hex.clone();
-                            if dpi_mode && !dpi_stage_colors.is_empty() {
-                                pending_dpi_color = Some((sel_slot, hex, true));
-                            } else {
-                                let mut next_pal = pal_hexes.clone();
-                                let slot = sel_slot.min(next_pal.len().saturating_sub(1));
-                                if !next_pal.is_empty() {
-                                    next_pal[slot] = hex.clone();
-                                }
-                                let patch = if uses_user_colors {
-                                    json!({ "color": hex, "user_colors": next_pal })
+                    let hex_edit_flag = Id::unique("lighting_hex_editing");
+                    let hex_focus_once = Id::unique("lighting_hex_focus_once");
+                    let mut hex_editing = ui.ctx().data(|d| d.get_temp::<bool>(hex_edit_flag).unwrap_or(false));
+                    if hex_editing {
+                        let hex_resp = ui.add_sized(
+                            vec2(96.0, 26.0),
+                            egui::TextEdit::singleline(&mut ui_st.hex_input)
+                                .id(Id::unique("lighting_hex_te"))
+                                .frame(egui::Frame::NONE)
+                                .font(dm.ty.mono_medium())
+                                .text_color(if hex_valid { cs.on_surface } else { cs.error })
+                                .hint_text("#FF0000")
+                                .char_limit(7),
+                        );
+                        let want_focus = ui.ctx().data(|d| d.get_temp::<bool>(hex_focus_once).unwrap_or(false));
+                        if want_focus {
+                            hex_resp.request_focus();
+                            ui.ctx().data_mut(|d| d.remove::<bool>(hex_focus_once));
+                        } else if !hex_resp.has_focus() {
+                            ui.ctx().data_mut(|d| d.remove::<bool>(hex_edit_flag));
+                        }
+                        hex_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::TextInput,
+                                ui.is_enabled(),
+                                "Hex color code",
+                            )
+                        });
+                        if hex_resp.changed() {
+                            if let Some(parsed) = parse_hex_color(&ui_st.hex_input) {
+                                let hex = format_hex_color(parsed);
+                                ui_st.hex_synced_from = hex.clone();
+                                if dpi_mode && !dpi_stage_colors.is_empty() {
+                                    pending_dpi_color = Some((sel_slot, hex, true));
                                 } else {
-                                    json!({ "color": hex, "palette": next_pal })
-                                };
-                                pending_mode_pal_save = Some((effective_mode.clone(), next_pal, hex));
-                                pending_patch = Some((patch, true));
+                                    let mut next_pal = pal_hexes.clone();
+                                    let slot = sel_slot.min(next_pal.len().saturating_sub(1));
+                                    if !next_pal.is_empty() {
+                                        next_pal[slot] = hex.clone();
+                                    }
+                                    let patch = if uses_user_colors {
+                                        json!({ "color": hex, "user_colors": next_pal })
+                                    } else {
+                                        json!({ "color": hex, "palette": next_pal })
+                                    };
+                                    pending_mode_pal_save = Some((effective_mode.clone(), next_pal, hex));
+                                    pending_patch = Some((patch, true));
+                                }
                             }
+                        }
+                    } else {
+                        let (hr, hresp) = ui.allocate_exact_size(vec2(96.0, 26.0), Sense::click() - Sense::FOCUSABLE);
+                        ui.painter().text(
+                            pos2(hr.left(), hr.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &ui_st.hex_input,
+                            dm.ty.mono_medium(),
+                            if hex_valid { cs.on_surface } else { cs.error },
+                        );
+                        if hresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        }
+                        if hresp.clicked() {
+                            hex_editing = true;
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(hex_edit_flag, true);
+                                d.insert_temp(hex_focus_once, true);
+                            });
+                            let _ = hex_editing;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

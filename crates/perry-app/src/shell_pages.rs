@@ -35,6 +35,7 @@ pub struct CatalogItem {
     pub status: ModuleStatus,
     pub description: String,
     pub base_url: String,
+    pub illustration: String,
     pub files: Vec<String>,
     pub download_url: String,
 }
@@ -51,13 +52,23 @@ fn module_status_badge(status: ModuleStatus) -> (&'static str, M3BadgeTone) {
 pub struct ModulesUiState {
     pub browsing_catalog: bool,
     pub search_query: String,
-    pub category_filter: usize,
+    pub category_filter: Option<DeviceCategory>,
     pub catalog_items: Vec<CatalogItem>,
     pub catalog_status: String,
     pub catalog_loading: bool,
     catalog_rx: Option<std::sync::mpsc::Receiver<Result<Vec<CatalogItem>, String>>>,
     pub installing_id: Option<String>,
     install_rx: Option<std::sync::mpsc::Receiver<Result<(String, tempfile::TempDir), String>>>,
+    thumb_paths: HashMap<String, String>,
+    thumb_inflight: std::collections::HashSet<String>,
+    thumb_rx: Option<std::sync::mpsc::Receiver<(String, Option<String>)>>,
+    thumb_tx: Option<std::sync::mpsc::Sender<(String, Option<String>)>>,
+}
+
+impl ModulesUiState {
+    pub fn has_pending_thumbs(&self) -> bool {
+        !self.thumb_inflight.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -574,7 +585,7 @@ pub fn show_modules_page(
     dm: &M3Density,
 ) -> Option<ModulesAction> {
     if state.browsing_catalog {
-        return show_module_browser(ui, ctrl, state, cs, dm);
+        return show_module_browser(ui, ctrl, cache, state, cs, dm);
     }
     let mut action = None;
     let cards = ctrl.module_cards();
@@ -939,16 +950,135 @@ fn paint_module_tile(
     (btn_resp.clicked(), btn_resp.hovered())
 }
 
+fn catalog_thumb_cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("perry")
+        .join("catalog_thumbs")
+}
+
+fn is_image_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+}
+
+/// Polls background catalog thumbnail downloads; returns true while downloads are still in flight.
+pub fn poll_catalog_thumbs(state: &mut ModulesUiState) -> bool {
+    if let Some(rx) = &state.thumb_rx {
+        while let Ok((id, path_opt)) = rx.try_recv() {
+            state.thumb_inflight.remove(&id);
+            state.thumb_paths.insert(id, path_opt.unwrap_or_default());
+        }
+    }
+    !state.thumb_inflight.is_empty()
+}
+
+fn resolve_catalog_thumb(
+    ctrl: &AppController,
+    state: &mut ModulesUiState,
+    item: &CatalogItem,
+) -> Option<String> {
+    // Prefer the installed local module asset immediately when present.
+    if let Some(rec) = ctrl.registry.find_module(&item.id) {
+        if let Some(p) = rec.manifest.resolved_illustration_path() {
+            if p.exists() {
+                return Some(p.display().to_string());
+            }
+        }
+    }
+    if item.illustration.is_empty() {
+        return None;
+    }
+    if let Some(cached) = state.thumb_paths.get(&item.id) {
+        return if cached.is_empty() { None } else { Some(cached.clone()) };
+    }
+    if state.thumb_inflight.contains(&item.id) {
+        return None;
+    }
+
+    let safe_id: String = item
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let ext = PathBuf::from(&item.illustration)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let cache_dir = catalog_thumb_cache_dir();
+    let dst = cache_dir.join(format!("{safe_id}.{ext}"));
+    if dst.is_file() {
+        let s = dst.display().to_string();
+        state.thumb_paths.insert(item.id.clone(), s.clone());
+        return Some(s);
+    }
+
+    let Ok(base) = perry_sdk::validate_catalog_url(item.base_url.trim_end_matches('/')) else {
+        state.thumb_paths.insert(item.id.clone(), String::new());
+        return None;
+    };
+    if !perry_sdk::is_safe_relative_subpath(&item.illustration) {
+        state.thumb_paths.insert(item.id.clone(), String::new());
+        return None;
+    }
+
+    if state.thumb_tx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.thumb_tx = Some(tx);
+        state.thumb_rx = Some(rx);
+    }
+    let tx = state.thumb_tx.clone().unwrap();
+    let id = item.id.clone();
+    let url = format!("{base}/{}", item.illustration);
+    state.thumb_inflight.insert(id.clone());
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let fetched = (|| -> Option<String> {
+            let config = ureq::config::Config::builder()
+                .max_redirects(0)
+                .timeout_global(Some(std::time::Duration::from_secs(8)))
+                .build();
+            let agent: ureq::Agent = config.into();
+            let mut resp = agent.get(&url).call().ok()?;
+            let mut buf = Vec::new();
+            resp.body_mut()
+                .as_reader()
+                .take((MAX_CATALOG_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.is_empty() || buf.len() > MAX_CATALOG_BYTES {
+                return None;
+            }
+            std::fs::create_dir_all(&cache_dir).ok()?;
+            let tmp = cache_dir.join(format!("{safe_id}.{ext}.tmp"));
+            std::fs::write(&tmp, &buf).ok()?;
+            std::fs::rename(&tmp, &dst).ok()?;
+            Some(dst.display().to_string())
+        })();
+        let _ = tx.send((id, fetched));
+    });
+    None
+}
+
 fn show_module_browser(
     ui: &mut Ui,
     ctrl: &mut AppController,
+    cache: &mut ArtworkCache,
     state: &mut ModulesUiState,
     cs: &ColorScheme,
     dm: &M3Density,
 ) -> Option<ModulesAction> {
     show_centered_scroll(ui, 1080.0, dm, |ui, cw| {
         ui.horizontal(|ui| {
-            if m3_button(
+            let back_resp = m3_button(
                 ui,
                 "Back",
                 M3ButtonStyle::Tonal,
@@ -957,9 +1087,9 @@ fn show_module_browser(
                 None,
                 cs,
                 &dm.ty,
-            )
-            .clicked()
-            {
+            );
+            perry_ui::set_preferred_page_first_focus(ui.ctx(), back_resp.id);
+            if back_resp.clicked() {
                 state.browsing_catalog = false;
             }
             ui.add_space(6.0);
@@ -988,28 +1118,49 @@ fn show_module_browser(
 
         ui.add_space(dm.section_gap);
 
-        // Full-pill M3 Expressive Search Bar
+        // Full-pill M3 Expressive Search Bar (click-to-edit so arrow nav stays on buttons/toggles)
         m3_search_bar(ui, &mut state.search_query, "Search mice, keyboards, controllers…", cw, cs, dm);
         ui.add_space(12.0);
 
-        // Morphing M3 Expressive Filter Chips (all 7 standardized categories)
+        // Dynamic filter chips: show "All" plus ONLY categories present in the catalog.
+        let mut present_cats: Vec<DeviceCategory> = Vec::new();
+        for cat in [
+            DeviceCategory::Mouse,
+            DeviceCategory::Keyboard,
+            DeviceCategory::Speaker,
+            DeviceCategory::Gamepad,
+            DeviceCategory::Headset,
+            DeviceCategory::Mic,
+            DeviceCategory::Monitor,
+            DeviceCategory::Other,
+        ] {
+            if state.catalog_items.iter().any(|it| it.category == cat) {
+                present_cats.push(cat);
+            }
+        }
+        if let Some(sel) = state.category_filter {
+            if !present_cats.contains(&sel) {
+                state.category_filter = None;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for (i, (lbl, ic)) in [
-                ("All", None),
-                ("Mouse", Some(IconKind::Mouse)),
-                ("Keyboard", Some(IconKind::Keyboard)),
-                ("Speakers", Some(IconKind::Devices)),
-                ("Gamepad", Some(IconKind::Controller)),
-                ("Headset", Some(IconKind::Headset)),
-                ("Mic", Some(IconKind::Devices)),
-                ("Monitor", Some(IconKind::Devices)),
-            ]
-            .iter()
-            .enumerate()
-            {
-                if m3_filter_chip(ui, lbl, state.category_filter == i, *ic, cs, &dm.ty).clicked() {
-                    state.category_filter = i;
+            if m3_filter_chip(ui, "All", state.category_filter.is_none(), None, cs, &dm.ty).clicked() {
+                state.category_filter = None;
+            }
+            for cat in &present_cats {
+                let (lbl, ic) = match cat {
+                    DeviceCategory::Mouse => ("Mouse", Some(IconKind::Mouse)),
+                    DeviceCategory::Keyboard => ("Keyboard", Some(IconKind::Keyboard)),
+                    DeviceCategory::Speaker => ("Speakers", Some(IconKind::Devices)),
+                    DeviceCategory::Gamepad => ("Gamepad", Some(IconKind::Controller)),
+                    DeviceCategory::Headset => ("Headset", Some(IconKind::Headset)),
+                    DeviceCategory::Mic => ("Mic", Some(IconKind::Devices)),
+                    DeviceCategory::Monitor => ("Monitor", Some(IconKind::Devices)),
+                    DeviceCategory::Other => ("Other", Some(IconKind::Devices)),
+                };
+                if m3_filter_chip(ui, lbl, state.category_filter == Some(*cat), ic, cs, &dm.ty).clicked() {
+                    state.category_filter = Some(*cat);
                 }
             }
         });
@@ -1021,16 +1172,7 @@ fn show_module_browser(
             .catalog_items
             .iter()
             .filter(|item| {
-                let cat_ok = match state.category_filter {
-                    1 => item.category == DeviceCategory::Mouse,
-                    2 => item.category == DeviceCategory::Keyboard,
-                    3 => item.category == DeviceCategory::Speaker,
-                    4 => item.category == DeviceCategory::Gamepad,
-                    5 => item.category == DeviceCategory::Headset,
-                    6 => item.category == DeviceCategory::Mic,
-                    7 => item.category == DeviceCategory::Monitor,
-                    _ => true,
-                };
+                let cat_ok = state.category_filter.is_none_or(|sel| item.category == sel);
                 let q_ok = q.is_empty()
                     || item.name.to_ascii_lowercase().contains(&q)
                     || item.manufacturer.to_ascii_lowercase().contains(&q)
@@ -1041,7 +1183,7 @@ fn show_module_browser(
             .collect();
 
         if filtered.is_empty() {
-            m3_card(ui, cw, 160.0, M3CardStyle::FilledLow, dm.group_outer_radius, dm.card_pad, cs, |ui| {
+            m3_card(ui, cw, 160.0, M3CardStyle::FilledLow, M3Shape::MEDIUM, dm.card_pad, cs, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(36.0);
                     let msg = if !state.catalog_status.is_empty() {
@@ -1061,10 +1203,12 @@ fn show_module_browser(
             return;
         }
 
-        let cols = if cw >= 860.0 { 4 } else if cw >= 600.0 { 3 } else { 2 };
-        let gap = if dm.compact { 12.0 } else { 16.0 };
-        let tw = ((cw - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
-        let th = if dm.compact { 196.0 } else { 222.0 };
+        // Larger, softer-radius square cards (12dp) with dedicated artwork well and unclipped bottom Install button.
+        let cols = if cw >= 960.0 { 3 } else if cw >= 620.0 { 2 } else { 1 };
+        let gap = if dm.compact { 14.0 } else { 18.0 };
+        let tw = ((cw - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
+        let th = tw;
+        let card_r = M3Shape::MEDIUM;
         for row_start in (0..filtered.len()).step_by(cols) {
             let row_end = (row_start + cols).min(filtered.len());
             let (rr, _) = ui.allocate_exact_size(vec2(cw, th), Sense::hover());
@@ -1072,47 +1216,108 @@ fn show_module_browser(
                 let cr = Rect::from_min_size(pos2(rr.left() + ci as f32 * (tw + gap), rr.top()), vec2(tw, th));
                 let installed = ctrl.registry.find_module(&item.id).is_some();
                 let (st_lbl, st_tone) = module_status_badge(item.status);
-                perry_ui::m3_card_rect(ui, cr, M3CardStyle::FilledLow, dm.group_outer_radius, 14.0, cs, |ui| {
-                    ui.horizontal(|ui| {
-                        m3_badge(ui, st_lbl, st_tone, cs, &dm.ty);
-                    });
-                    ui.add_space(8.0);
-                    ui.vertical_centered(|ui| {
-                        let (ic, ic_bg, ic_fg) = match item.category {
-                            DeviceCategory::Mouse => (IconKind::Mouse, cs.primary_container, cs.on_primary_container),
-                            DeviceCategory::Keyboard => (IconKind::Keyboard, cs.secondary_container, cs.on_secondary_container),
-                            DeviceCategory::Gamepad => (IconKind::Controller, cs.tertiary_container, cs.on_tertiary_container),
-                            DeviceCategory::Headset => (IconKind::Headset, cs.success_container, cs.on_success_container),
-                            _ => (IconKind::Devices, cs.primary_container, cs.on_primary_container),
-                        };
-                        let (ir, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-                        ui.painter().rect_filled(ir, M3Shape::uniform(16.0), ic_bg);
-                        perry_ui::paint_icon(ui.painter(), ir.center(), 24.0, ic, ic_fg);
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(&item.name).font(dm.ty.title_small()).color(cs.on_surface));
-                        ui.label(
-                            egui::RichText::new(format!("{} · v{}", item.manufacturer, item.version))
-                                .font(dm.ty.body_small())
-                                .color(cs.on_surface_variant),
-                        );
-                        ui.add_space(12.0);
-                        let is_installing = state.installing_id.as_deref() == Some(item.id.as_str());
-                        let can_install = !installed
-                            && state.installing_id.is_none()
-                            && (!item.base_url.is_empty() || !item.download_url.is_empty());
-                        let lbl = if installed {
-                            "Installed"
-                        } else if is_installing {
-                            "Installing…"
-                        } else {
-                            "Install"
-                        };
-                        let style = if installed { M3ButtonStyle::Outlined } else { M3ButtonStyle::Filled };
-                        if m3_button_ex(ui, lbl, style, M3ButtonSize::Xs, None, Some(108.0), can_install, false, cs, &dm.ty).clicked() {
-                            start_catalog_install(ctrl, state, item.clone());
-                        }
-                    });
-                });
+                let thumb_path = resolve_catalog_thumb(ctrl, state, item);
+
+                ui.painter().rect_filled(cr, M3Shape::uniform(card_r), cs.surface_container_low);
+                let pad = 16.0;
+                let inner_clip = ui.clip_rect().intersect(cr);
+
+                // Top-left status badge
+                let badge_rect = Rect::from_min_size(pos2(cr.left() + pad, cr.top() + pad), vec2(tw - pad * 2.0, 24.0));
+                let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect).layout(Layout::left_to_right(Align::Center)));
+                bui.set_clip_rect(inner_clip);
+                m3_badge(&mut bui, st_lbl, st_tone, cs, &dm.ty);
+
+                // Dedicated centered artwork well displaying the module asset image
+                let btn_h = 34.0;
+                let meta_h = 46.0;
+                let well_top = cr.top() + pad + 28.0;
+                let well_bottom = cr.bottom() - pad - btn_h - 12.0 - meta_h - 10.0;
+                let well_rect = Rect::from_min_max(
+                    pos2(cr.left() + pad, well_top),
+                    pos2(cr.right() - pad, (well_bottom).max(well_top + 88.0)),
+                );
+                ui.painter().rect_filled(well_rect, M3Shape::uniform(M3Shape::SMALL), cs.surface_container);
+                if let Some(ref p) = thumb_path {
+                    let mut aui = ui.new_child(egui::UiBuilder::new().max_rect(well_rect.shrink(10.0)).layout(Layout::centered_and_justified(egui::Direction::TopDown)));
+                    aui.set_clip_rect(inner_clip.intersect(well_rect));
+                    show_device_canvas(
+                        &mut aui,
+                        cache,
+                        well_rect.shrink(10.0).size(),
+                        CanvasParams {
+                            artwork_path: p,
+                            mode: CanvasMode::ThumbnailOnly,
+                            category: item.category,
+                            inputs: &[],
+                            bindings: &[],
+                            anchor_overrides: &HashMap::new(),
+                            selected_control: "",
+                            hovered_control: &mut None,
+                            pick_anchors: false,
+                        },
+                        cs,
+                    );
+                } else {
+                    let (ic, ic_bg, ic_fg) = match item.category {
+                        DeviceCategory::Mouse => (IconKind::Mouse, cs.primary_container, cs.on_primary_container),
+                        DeviceCategory::Keyboard => (IconKind::Keyboard, cs.secondary_container, cs.on_secondary_container),
+                        DeviceCategory::Gamepad => (IconKind::Controller, cs.tertiary_container, cs.on_tertiary_container),
+                        DeviceCategory::Headset => (IconKind::Headset, cs.success_container, cs.on_success_container),
+                        _ => (IconKind::Devices, cs.primary_container, cs.on_primary_container),
+                    };
+                    let ir = Rect::from_center_size(well_rect.center(), vec2(56.0, 56.0));
+                    ui.painter().rect_filled(ir, M3Shape::uniform(M3Shape::MEDIUM), ic_bg);
+                    perry_ui::paint_icon(ui.painter(), ir.center(), 28.0, ic, ic_fg);
+                }
+
+                // Name + manufacturer/version (centered, clipped inside tile width)
+                let meta_rect = Rect::from_min_size(
+                    pos2(cr.left() + pad, well_rect.bottom() + 10.0),
+                    vec2(tw - pad * 2.0, meta_h),
+                );
+                let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect).layout(Layout::top_down(Align::Center)));
+                mui.set_clip_rect(inner_clip.intersect(meta_rect));
+                mui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.name)
+                            .font(dm.ty.title_medium())
+                            .color(cs.on_surface),
+                    )
+                    .truncate(),
+                );
+                mui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{} · v{}", item.manufacturer, item.version))
+                            .font(dm.ty.body_small())
+                            .color(cs.on_surface_variant),
+                    )
+                    .truncate(),
+                );
+
+                // Bottom-anchored Install button — guaranteed unclipped inside the tile
+                let btn_w = (tw - pad * 2.0).min(148.0);
+                let btn_rect = Rect::from_min_size(
+                    pos2(cr.center().x - btn_w * 0.5, cr.bottom() - pad - btn_h),
+                    vec2(btn_w, btn_h),
+                );
+                let mut bt_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                bt_ui.set_clip_rect(inner_clip);
+                let is_installing = state.installing_id.as_deref() == Some(item.id.as_str());
+                let can_install = !installed
+                    && state.installing_id.is_none()
+                    && (!item.base_url.is_empty() || !item.download_url.is_empty());
+                let lbl = if installed {
+                    "Installed"
+                } else if is_installing {
+                    "Installing…"
+                } else {
+                    "Install"
+                };
+                let style = if installed { M3ButtonStyle::Outlined } else { M3ButtonStyle::Filled };
+                if m3_button_ex(&mut bt_ui, lbl, style, M3ButtonSize::Sm, None, Some(btn_w), can_install, false, cs, &dm.ty).clicked() {
+                    start_catalog_install(ctrl, state, item.clone());
+                }
             }
             if row_end < filtered.len() {
                 ui.add_space(gap);
@@ -1319,7 +1524,7 @@ pub fn fetch_catalog(ctrl: &mut AppController, state: &mut ModulesUiState) {
                                 String::new()
                             }
                         });
-                    let files = v
+                    let files: Vec<String> = v
                         .get("files")
                         .and_then(Value::as_array)
                         .map(|arr| {
@@ -1329,6 +1534,13 @@ pub fn fetch_catalog(ctrl: &mut AppController, state: &mut ModulesUiState) {
                                 .collect()
                         })
                         .unwrap_or_else(|| vec!["manifest.json".into(), "module.luau".into()]);
+                    let illustration = v
+                        .get("illustration")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| files.iter().find(|f| is_image_file(f)).cloned())
+                        .unwrap_or_default();
                     Some(CatalogItem {
                         id,
                         name,
@@ -1338,6 +1550,7 @@ pub fn fetch_catalog(ctrl: &mut AppController, state: &mut ModulesUiState) {
                         status: v.get("status").and_then(Value::as_str).map(ModuleStatus::parse_lossy).unwrap_or(ModuleStatus::Untested),
                         description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
                         base_url,
+                        illustration,
                         files,
                         download_url: v.get("download_url").or_else(|| v.get("url")).and_then(Value::as_str).unwrap_or("").to_string(),
                     })

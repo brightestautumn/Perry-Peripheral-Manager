@@ -51,7 +51,7 @@ pub fn show_color_wheel(
     cs: &ColorScheme,
 ) -> bool {
     let diam = diameter.clamp(96.0, 260.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(diam, diam), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(vec2(diam, diam), Sense::click_and_drag() - Sense::FOCUSABLE);
     let tex_id = cache.ensure_tex(ui.ctx(), 256).id();
     ui.painter().image(
         tex_id,

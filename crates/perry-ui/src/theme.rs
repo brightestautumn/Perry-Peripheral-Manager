@@ -78,7 +78,7 @@ impl ThemeLabels {
     pub const ACT_REFRESH: &'static str = "Refresh";
     pub const ACT_SYNC_UDEV: &'static str = "Sync udev";
     pub const ACT_UPDATE_ALL: &'static str = "Update All";
-    pub const ACT_ADD_MOD: &'static str = "Add Module";
+    pub const ACT_ADD_MOD: &'static str = "Add Source";
     pub const ACT_BROWSE_MOD: &'static str = "Browse Modules";
     pub const ACT_NEW_PROFILE: &'static str = "New Profile";
     pub const ACT_DELETE: &'static str = "Delete";

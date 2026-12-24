@@ -186,7 +186,7 @@ pub fn show_device_canvas(
 ) -> CanvasOutput {
     let sense = match params.mode {
         CanvasMode::ThumbnailOnly => Sense::empty(),
-        CanvasMode::ControlsOverlay => Sense::click(),
+        CanvasMode::ControlsOverlay => Sense::click() - Sense::FOCUSABLE,
     };
     let (stage, resp) = ui.allocate_exact_size(size, sense);
     let mut out = CanvasOutput {

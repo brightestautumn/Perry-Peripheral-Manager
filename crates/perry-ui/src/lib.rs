@@ -12,8 +12,8 @@ pub use color::{AppTheme, ColorPalette, ColorScheme, StateLayer, blend_over, ler
 pub use components::*;
 pub use icons::{IconKind, paint_brand_mark, paint_icon};
 pub use kb_nav::{
-    active_slider_edit, begin_page_focus_scope, end_page_focus_scope, has_active_slider_edit,
-    is_kb_focus_visible, is_slider_editing, paint_kb_focus_and_scroll,
+    active_slider_edit, begin_page_focus_scope, clear_last_scrolled_focus, end_page_focus_scope,
+    has_active_slider_edit, is_kb_focus_visible, is_slider_editing, paint_kb_focus_and_scroll,
     paint_kb_focus_circle_and_scroll, record_page_focus_candidate, set_active_slider_edit,
     set_kb_focus_visible, set_preferred_page_first_focus, take_active_slider_edit,
 };
