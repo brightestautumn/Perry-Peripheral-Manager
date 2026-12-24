@@ -208,6 +208,8 @@ struct HostApp {
     sw: SwRenderer,
     app: Option<PerryApp>,
     next_repaint: Option<Instant>,
+    last_fb_size: (usize, usize),
+    bench: bool,
 }
 
 impl HostApp {
@@ -223,6 +225,8 @@ impl HostApp {
             sw: SwRenderer::default(),
             app: None,
             next_repaint: None,
+            last_fb_size: (0, 0),
+            bench: std::env::var_os("PERRY_BENCH").is_some(),
         }
     }
 
@@ -257,9 +261,22 @@ impl HostApp {
         let fb_w = size.width as usize;
         let fb_h = size.height as usize;
         if let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
-            if surface.resize(nw, nh).is_ok() {
+            let resized_ok = if self.last_fb_size != (fb_w, fb_h) {
+                if surface.resize(nw, nh).is_ok() {
+                    self.last_fb_size = (fb_w, fb_h);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if resized_ok {
                 if let Ok(mut buf) = surface.buffer_mut() {
+                    let bench = self.bench;
+                    let t0 = Instant::now();
                     let primitives = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                    let t1 = Instant::now();
                     self.sw.render_frame(
                         &primitives,
                         full_output.pixels_per_point,
@@ -268,6 +285,7 @@ impl HostApp {
                         fb_h,
                         &mut buf,
                     );
+                    let t2 = Instant::now();
 
                     if let Some(target) = app.take_snapshot_target() {
                         save_buffer_png(&target, fb_w, fb_h, &buf);
@@ -275,6 +293,17 @@ impl HostApp {
                     }
 
                     let _ = buf.present();
+                    if bench {
+                        let t3 = Instant::now();
+                        eprintln!(
+                            "[bench {}x{}] tess={:.2}ms render={:.2}ms present={:.2}ms total={:.2}ms",
+                            fb_w, fb_h,
+                            (t1 - t0).as_secs_f64() * 1000.0,
+                            (t2 - t1).as_secs_f64() * 1000.0,
+                            (t3 - t2).as_secs_f64() * 1000.0,
+                            (t3 - t0).as_secs_f64() * 1000.0,
+                        );
+                    }
                 }
             }
         }
