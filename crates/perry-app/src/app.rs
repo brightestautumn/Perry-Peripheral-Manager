@@ -266,32 +266,59 @@ impl PerryApp {
         self.last_applied_theme_key = (self.current_palette, self.current_theme, sys_dark, compact, anim);
     }
 
-    fn request_open_device(&mut self, module_id: &str) {
-        let cards = self.controller.module_cards();
-        let Some(card) = cards.iter().find(|c| c.manifest.id == module_id) else {
-            self.controller.toast("Module not found", true);
-            return;
-        };
-        if !card.abi_error.is_empty() {
-            self.controller.toast(card.abi_error.clone(), true);
-            return;
-        }
-        if !card.manifest.enabled {
-            self.controller.toast("Enable this module in Modules first", true);
-            return;
-        }
-        let connected = matches!(card.status, ConnectionStatus::Wired | ConnectionStatus::Wireless);
-        if connected || self.controller.is_global_simulate() {
-            if self.controller.open_module_workspace(module_id, !connected) {
-                let first_tab = card.manifest.category.standard_tabs()[0];
-                self.device_tab = first_tab;
+    fn request_open_device(&mut self, device_id: &str) {
+        let unified_opt = self
+            .controller
+            .unified_devices()
+            .into_iter()
+            .find(|u| {
+                u.id == device_id
+                    || u.endpoints
+                        .iter()
+                        .any(|e| e.endpoint_id == format!("luau:{device_id}"))
+            });
+
+        if let Some(u) = unified_opt {
+            let luau_id = u.endpoints.iter().find_map(|e| {
+                e.endpoint_id
+                    .strip_prefix("luau:")
+                    .map(str::to_string)
+            });
+            if let Some(ref mid) = luau_id {
+                let cards = self.controller.module_cards();
+                if let Some(card) = cards.iter().find(|c| &c.manifest.id == mid) {
+                    if !card.abi_error.is_empty() {
+                        self.controller.toast(card.abi_error.clone(), true);
+                        return;
+                    }
+                    if !card.manifest.enabled {
+                        self.controller.toast("Enable this module in Modules first", true);
+                        return;
+                    }
+                    let connected =
+                        matches!(card.status, ConnectionStatus::Wired | ConnectionStatus::Wireless);
+                    if !connected && !self.controller.is_global_simulate() {
+                        self.disconnected_prompt_id = Some(u.id.clone());
+                        return;
+                    }
+                }
+            }
+            let use_sim = self.controller.is_global_simulate()
+                || luau_id.as_deref().is_some_and(|mid| {
+                    self.controller.module_cards().iter().any(|c| {
+                        c.manifest.id == mid
+                            && !matches!(c.status, ConnectionStatus::Wired | ConnectionStatus::Wireless)
+                    })
+                });
+            if self.controller.open_unified_workspace(&u.id, use_sim) {
+                self.device_tab = crate::unified_backend::initial_tab_for_unified(&u);
                 self.controls_ui.popover_open = false;
                 self.controls_ui.pick_anchors = false;
                 self.macros_ui = MacrosUiState::from_controller(&self.controller);
             }
-        } else {
-            self.disconnected_prompt_id = Some(module_id.to_string());
+            return;
         }
+        self.controller.toast("Device not found", true);
     }
 
     fn handle_snapshot(&mut self, ctx: &egui::Context) {
@@ -409,7 +436,7 @@ impl PerryApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if m3_button(ui, "Run Simulation", M3ButtonStyle::Filled, M3ButtonSize::Sm, None, None, cs, &dm.ty).clicked() {
                         self.disconnected_prompt_id = None;
-                        if self.controller.open_module_workspace(&mod_id, true) {
+                        if self.controller.open_unified_workspace(&mod_id, true) {
                             self.device_tab = DeviceTab::Controls;
                             self.macros_ui = MacrosUiState::from_controller(&self.controller);
                         }
@@ -1022,6 +1049,7 @@ impl PerryApp {
         }
         if poll_catalog_install(&mut self.controller, &mut self.modules_ui)
             || self.modules_ui.installing_id.is_some()
+            || self.modules_ui.installing_service.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

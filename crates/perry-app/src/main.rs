@@ -5,6 +5,7 @@ mod module_worker;
 mod perf_macros_device;
 mod shell_pages;
 mod sw_render;
+mod unified_backend;
 
 use app::{AppLaunchOptions, PerryApp};
 use std::num::NonZeroU32;

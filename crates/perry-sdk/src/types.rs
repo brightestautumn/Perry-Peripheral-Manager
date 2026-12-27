@@ -972,6 +972,7 @@ pub struct AppPreferences {
     pub animations: bool,
     pub catalog_url: String,
     pub last_opened_module_id: String,
+    pub services: crate::backends::ServicesPreferences,
 }
 
 impl Default for AppPreferences {
@@ -983,6 +984,7 @@ impl Default for AppPreferences {
             animations: true,
             catalog_url: DEFAULT_CATALOG_URL.into(),
             last_opened_module_id: String::new(),
+            services: crate::backends::ServicesPreferences::default(),
         }
     }
 }

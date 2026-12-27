@@ -1399,30 +1399,207 @@ pub fn show_device_tab(
             }
         }
 
-        if let Some(m) = &manifest_opt {
+        let active_unified = ctrl.active_unified().cloned();
+        let all_unified = ctrl.unified_devices();
+        let mut pending_owner_change: Option<(perry_sdk::CapabilityDomain, String)> = None;
+        let mut pending_split = false;
+        let mut pending_link: Option<String> = None;
+
+        if let Some(ref u) = active_unified {
             ui.add_space(dm.section_gap);
-            m3_section_header(ui, ThemeLabels::SECTION_DANGER, cs, dm);
-            let mut btn_clicked = false;
-            let (r_rm, _) = m3_grouped_row(
-                ui, cw, GroupPosition::Single,
-                Some(IconKind::Delete), Some((cs.error_container, cs.on_error_container)),
-                "Uninstall Module", Some("Remove this Luau module from ~/.local/share/perry/modules"), true, cs, dm,
-                |ui| {
-                    btn_clicked = m3_button(
+            m3_section_header(ui, "Sources & Merging", cs, dm);
+            for (i, ep) in u.endpoints.iter().enumerate() {
+                let pos = GroupPosition::from_index(i, u.endpoints.len());
+                let ep_id_str = match (ep.vid, ep.pid) {
+                    (Some(v), Some(p)) => format!("{v:04X}:{p:04X}"),
+                    _ => ep
+                        .serial
+                        .clone()
+                        .unwrap_or_else(|| "Service".to_string()),
+                };
+                m3_grouped_row(
+                    ui,
+                    cw,
+                    pos,
+                    Some(IconKind::Layers),
+                    Some((cs.secondary_container, cs.on_secondary_container)),
+                    ep.backend.label(),
+                    Some(&ep.detail),
+                    false,
+                    cs,
+                    dm,
+                    |ui| {
+                        m3_badge(ui, &ep_id_str, M3BadgeTone::Neutral, cs, &dm.ty);
+                    },
+                );
+                if i + 1 < u.endpoints.len() {
+                    ui.add_space(dm.group_item_gap);
+                }
+            }
+
+            // Per-domain owner switcher whenever 2+ services provide the same capability.
+            let contested: Vec<(perry_sdk::CapabilityDomain, Vec<perry_sdk::BackendEndpoint>, String)> =
+                perry_sdk::CapabilityDomain::ALL
+                    .iter()
+                    .copied()
+                    .filter_map(|dom| {
+                        let cands: Vec<perry_sdk::BackendEndpoint> = u
+                            .candidates_for(dom)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        if cands.len() < 2 {
+                            return None;
+                        }
+                        let cur = u.domain_owners.get(&dom)?.clone();
+                        Some((dom, cands, cur))
+                    })
+                    .collect();
+
+            if !contested.is_empty() {
+                ui.add_space(8.0);
+                for (i, (dom, cands, cur_id)) in contested.iter().enumerate() {
+                    let pos = GroupPosition::from_index(i, contested.len());
+                    m3_grouped_row(
                         ui,
-                        ThemeLabels::ACT_UNINSTALL,
-                        M3ButtonStyle::ErrorTonal,
-                        M3ButtonSize::Xs,
-                        Some(IconKind::Delete),
-                        None,
+                        cw,
+                        pos,
+                        Some(IconKind::Tune),
+                        Some((cs.primary_container, cs.on_primary_container)),
+                        &format!("{} Source", dom.label()),
+                        Some("Choose which service handles this tab"),
+                        false,
                         cs,
-                        &dm.ty,
-                    )
-                    .clicked();
-                },
-            );
-            if r_rm.clicked() || btn_clicked {
-                confirm_uninstall = Some(m.id.clone());
+                        dm,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                for c in cands {
+                                    let active = &c.endpoint_id == cur_id;
+                                    let style = if active {
+                                        M3ButtonStyle::Filled
+                                    } else {
+                                        M3ButtonStyle::Tonal
+                                    };
+                                    if m3_button(
+                                        ui,
+                                        c.backend.label(),
+                                        style,
+                                        M3ButtonSize::Xs,
+                                        None,
+                                        None,
+                                        cs,
+                                        &dm.ty,
+                                    )
+                                    .clicked()
+                                        && !active
+                                    {
+                                        pending_owner_change = Some((*dom, c.endpoint_id.clone()));
+                                    }
+                                }
+                            });
+                        },
+                    );
+                    if i + 1 < contested.len() {
+                        ui.add_space(dm.group_item_gap);
+                    }
+                }
+            }
+
+            if u.is_merged {
+                ui.add_space(8.0);
+                if m3_button(
+                    ui,
+                    "Split into separate devices",
+                    M3ButtonStyle::Tonal,
+                    M3ButtonSize::Xs,
+                    Some(IconKind::Layers),
+                    None,
+                    cs,
+                    &dm.ty,
+                )
+                .clicked()
+                {
+                    pending_split = true;
+                }
+            } else {
+                let others: Vec<_> = all_unified
+                    .iter()
+                    .filter(|o| o.id != u.id)
+                    .collect();
+                if !others.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Link with:")
+                                .font(dm.ty.body_small())
+                                .color(cs.on_surface_variant),
+                        );
+                        for o in others.iter().take(6) {
+                            let lbl = format!(
+                                "{} ({})",
+                                o.display_name,
+                                o.source_badges()
+                                    .iter()
+                                    .map(|b| b.label())
+                                    .collect::<Vec<_>>()
+                                    .join("+")
+                            );
+                            if m3_button(
+                                ui,
+                                &lbl,
+                                M3ButtonStyle::Outlined,
+                                M3ButtonSize::Xs,
+                                Some(IconKind::Add),
+                                None,
+                                cs,
+                                &dm.ty,
+                            )
+                            .clicked()
+                            {
+                                pending_link = Some(o.id.clone());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        if let Some((dom, eid)) = pending_owner_change {
+            ctrl.set_active_domain_owner(dom, &eid);
+        }
+        if pending_split {
+            ctrl.split_active_device();
+        }
+        if let Some(other_id) = pending_link {
+            ctrl.link_active_device_with(&other_id);
+        }
+
+        if let Some(m) = &manifest_opt {
+            if !ctrl.is_active_external_only() {
+                ui.add_space(dm.section_gap);
+                m3_section_header(ui, ThemeLabels::SECTION_DANGER, cs, dm);
+                let mut btn_clicked = false;
+                let (r_rm, _) = m3_grouped_row(
+                    ui, cw, GroupPosition::Single,
+                    Some(IconKind::Delete), Some((cs.error_container, cs.on_error_container)),
+                    "Uninstall Module", Some("Remove this Luau module from ~/.local/share/perry/modules"), true, cs, dm,
+                    |ui| {
+                        btn_clicked = m3_button(
+                            ui,
+                            ThemeLabels::ACT_UNINSTALL,
+                            M3ButtonStyle::ErrorTonal,
+                            M3ButtonSize::Xs,
+                            Some(IconKind::Delete),
+                            None,
+                            cs,
+                            &dm.ty,
+                        )
+                        .clicked();
+                    },
+                );
+                if r_rm.clicked() || btn_clicked {
+                    confirm_uninstall = Some(m.id.clone());
+                }
             }
         }
     });

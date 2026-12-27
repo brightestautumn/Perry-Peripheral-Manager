@@ -28,16 +28,31 @@ pub enum ModulesAction {
 #[derive(Clone)]
 pub struct CatalogItem {
     pub id: String,
+    pub source: perry_sdk::BackendKind,
     pub name: String,
     pub manufacturer: String,
     pub version: String,
     pub category: DeviceCategory,
     pub status: ModuleStatus,
     pub description: String,
+    pub device_range: String,
+    pub settings_provided: Vec<String>,
+    pub setup_note: String,
+    pub upstream_url: String,
     pub base_url: String,
     pub illustration: String,
     pub files: Vec<String>,
     pub download_url: String,
+}
+
+fn source_badge_label(source: perry_sdk::BackendKind) -> (&'static str, M3BadgeTone) {
+    match source {
+        perry_sdk::BackendKind::LuauModule => ("Perry", M3BadgeTone::Success),
+        perry_sdk::BackendKind::Libratbag => ("libratbag", M3BadgeTone::Neutral),
+        perry_sdk::BackendKind::OpenRgb => ("OpenRGB", M3BadgeTone::Neutral),
+        perry_sdk::BackendKind::OpenRazer => ("OpenRazer", M3BadgeTone::Neutral),
+        perry_sdk::BackendKind::HeadsetControl => ("HeadsetControl", M3BadgeTone::Neutral),
+    }
 }
 
 fn module_status_badge(status: ModuleStatus) -> (&'static str, M3BadgeTone) {
@@ -59,6 +74,9 @@ pub struct ModulesUiState {
     catalog_rx: Option<std::sync::mpsc::Receiver<Result<Vec<CatalogItem>, String>>>,
     pub installing_id: Option<String>,
     install_rx: Option<std::sync::mpsc::Receiver<Result<(String, tempfile::TempDir), String>>>,
+    pub installing_service: Option<perry_sdk::BackendKind>,
+    service_install_rx: Option<std::sync::mpsc::Receiver<Result<(perry_sdk::BackendKind, String), String>>>,
+    pub detail_item: Option<CatalogItem>,
     thumb_paths: HashMap<String, String>,
     thumb_inflight: std::collections::HashSet<String>,
     thumb_rx: Option<std::sync::mpsc::Receiver<(String, Option<String>)>>,
@@ -252,10 +270,21 @@ pub fn show_home_page(
     dm: &M3Density,
 ) -> Option<HomeAction> {
     let mut action = None;
-    let cards = ctrl.module_cards();
+    let luau_cards = ctrl.module_cards();
+    let unified = ctrl.unified_devices();
+    let cards: Vec<(perry_sdk::UnifiedDevice, Option<ModuleCardInfo>)> = unified
+        .into_iter()
+        .map(|u| {
+            let luau = u.endpoints.iter().find_map(|e| {
+                let mid = e.endpoint_id.strip_prefix("luau:")?;
+                luau_cards.iter().find(|c| c.manifest.id == mid).cloned()
+            });
+            (u, luau)
+        })
+        .collect();
     let connected = cards
         .iter()
-        .filter(|c| matches!(c.status, ConnectionStatus::Wired | ConnectionStatus::Wireless))
+        .filter(|(u, _)| matches!(u.status, ConnectionStatus::Wired | ConnectionStatus::Wireless))
         .count();
 
     show_centered_scroll(ui, 1140.0, dm, |ui, cw| {
@@ -269,13 +298,13 @@ pub fn show_home_page(
                         .color(cs.on_surface),
                 );
                 let sub = if cards.is_empty() {
-                    "Install a device module to get started".to_string()
+                    "Install a module or external service to get started".to_string()
                 } else if ctrl.is_global_simulate() {
                     format!("{} configured · Simulation mode active", cards.len())
                 } else if connected == 0 {
-                    format!("{} installed · Ready to connect", cards.len())
+                    format!("{} configured · Ready to connect", cards.len())
                 } else {
-                    format!("{connected} connected · {} installed", cards.len())
+                    format!("{connected} connected · {} total", cards.len())
                 };
                 ui.label(
                     egui::RichText::new(sub)
@@ -354,14 +383,18 @@ pub fn show_home_page(
 
         let spans: Vec<(usize, usize)> = cards
             .iter()
-            .map(|c| {
-                if let Some((sx, sy)) = c.manifest.card_span() {
-                    (sx.clamp(1, cols), sy.clamp(1, 2))
-                } else if let Some(aspect) = cache.artwork_aspect(ui.ctx(), &c.resolved_svg) {
-                    if aspect > 1.38 && cols >= 2 {
-                        (2, 1)
-                    } else if aspect < 0.66 {
-                        (1, 2)
+            .map(|(_u, luau_opt)| {
+                if let Some(c) = luau_opt {
+                    if let Some((sx, sy)) = c.manifest.card_span() {
+                        (sx.clamp(1, cols), sy.clamp(1, 2))
+                    } else if let Some(aspect) = cache.artwork_aspect(ui.ctx(), &c.resolved_svg) {
+                        if aspect > 1.38 && cols >= 2 {
+                            (2, 1)
+                        } else if aspect < 0.66 {
+                            (1, 2)
+                        } else {
+                            (1, 1)
+                        }
                     } else {
                         (1, 1)
                     }
@@ -428,7 +461,7 @@ pub fn show_home_page(
             );
             let resp = ui.interact(
                 base_r,
-                ui.scope_id().with(("home_tile", &cards[idx].manifest.id)),
+                ui.scope_id().with(("home_tile", &cards[idx].0.id)),
                 Sense::click(),
             );
             perry_ui::set_preferred_page_first_focus(ui.ctx(), resp.id);
@@ -446,7 +479,7 @@ pub fn show_home_page(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
-                action = Some(HomeAction::OpenDevice(cards[idx].manifest.id.clone()));
+                action = Some(HomeAction::OpenDevice(cards[idx].0.id.clone()));
             }
             tile_info.push((base_r, idx, hov, resp));
         }
@@ -454,20 +487,122 @@ pub fn show_home_page(
         // Paint non-hovered first, then hovered on top so hover growth never clips behind siblings.
         for (r, idx, hov, resp) in &tile_info {
             if hovered_idx != Some(*idx) {
-                paint_device_tile(ui, *r, &cards[*idx], cache, *hov, cs, dm, true);
+                let (u, luau_opt) = &cards[*idx];
+                if let Some(c) = luau_opt {
+                    paint_device_tile(ui, *r, c, cache, *hov, cs, dm, true);
+                } else {
+                    paint_external_unified_tile(ui, *r, u, *hov, cs, dm);
+                }
+                paint_unified_source_pill(ui, *r, u, *hov, cs, dm);
                 let fr = r.expand(*hov * 5.0);
                 paint_kb_focus_and_scroll(ui, resp, fr, M3Shape::uniform(dm.group_outer_radius + 4.0 * *hov), false, cs);
             }
         }
         if let Some(hi) = hovered_idx {
             let (r, idx, hov, resp) = &tile_info[hi];
-            paint_device_tile(ui, *r, &cards[*idx], cache, *hov, cs, dm, true);
+            let (u, luau_opt) = &cards[*idx];
+            if let Some(c) = luau_opt {
+                paint_device_tile(ui, *r, c, cache, *hov, cs, dm, true);
+            } else {
+                paint_external_unified_tile(ui, *r, u, *hov, cs, dm);
+            }
+            paint_unified_source_pill(ui, *r, u, *hov, cs, dm);
             let fr = r.expand(*hov * 5.0);
             paint_kb_focus_and_scroll(ui, resp, fr, M3Shape::uniform(dm.group_outer_radius + 4.0 * *hov), false, cs);
         }
     });
 
     action
+}
+
+fn paint_unified_source_pill(
+    ui: &mut Ui,
+    base_rect: Rect,
+    u: &perry_sdk::UnifiedDevice,
+    hov: f32,
+    cs: &ColorScheme,
+    dm: &M3Density,
+) {
+    let badges = u.source_badges();
+    // Only show pill on merged devices or pure external-service devices (keeps solo Luau cards clean).
+    if badges.len() <= 1 && badges.first() == Some(&perry_sdk::BackendKind::LuauModule) {
+        return;
+    }
+    let label: String = badges
+        .iter()
+        .map(|b| b.label())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let rect = base_rect.expand(hov * 5.0);
+    let galley = ui.painter().layout_no_wrap(label, dm.ty.label_small(), cs.on_secondary_container);
+    let pill_w = (galley.size().x + 14.0).min(rect.width() - 48.0);
+    let left_offset = if u.battery_percent.is_some() { 54.0 } else { 14.0 };
+    let pill_r = Rect::from_min_size(
+        pos2(rect.left() + left_offset, rect.top() + 12.0),
+        vec2(pill_w, 20.0),
+    );
+    ui.painter().rect_filled(pill_r, M3Shape::uniform(10.0), cs.secondary_container);
+    let clip = ui.clip_rect().intersect(pill_r.shrink2(vec2(6.0, 0.0)));
+    ui.painter().with_clip_rect(clip).galley(
+        pos2(pill_r.left() + 7.0, pill_r.center().y - galley.size().y * 0.5),
+        galley,
+        cs.on_secondary_container,
+    );
+}
+
+fn paint_external_unified_tile(
+    ui: &mut Ui,
+    base_rect: Rect,
+    u: &perry_sdk::UnifiedDevice,
+    hov: f32,
+    cs: &ColorScheme,
+    dm: &M3Density,
+) {
+    let rect = base_rect.expand(hov * 5.0);
+    let r = dm.group_outer_radius + 4.0 * hov.clamp(0.0, 1.0);
+    paint_m3_tile_elevation(ui.painter(), rect, r, hov.clamp(0.0, 1.0), false, cs);
+    let bg_rest = lerp_color(cs.surface_container_low, cs.secondary_container, if cs.is_dark { 0.12 } else { 0.10 });
+    let bg_hov = lerp_color(cs.surface_container_high, cs.secondary_container, if cs.is_dark { 0.22 } else { 0.20 });
+    ui.painter().rect_filled(rect, M3Shape::uniform(r), lerp_color(bg_rest, bg_hov, hov.clamp(0.0, 1.0)));
+
+    let dot_col = match u.status {
+        ConnectionStatus::Wired | ConnectionStatus::Wireless => cs.success,
+        ConnectionStatus::Simulated => cs.secondary,
+        ConnectionStatus::Error => cs.error,
+        _ => cs.outline_variant,
+    };
+    ui.painter().circle_filled(pos2(rect.right() - 18.0, rect.top() + 18.0), 4.5, dot_col);
+    if let Some(pct) = u.battery_percent {
+        ui.painter().text(
+            pos2(rect.right() - 30.0, rect.top() + 18.0),
+            Align2::RIGHT_CENTER,
+            format!("{pct}%"),
+            dm.ty.mono_small(),
+            cs.on_surface_variant,
+        );
+    }
+
+    let (ic, ic_bg, ic_fg) = match u.category {
+        DeviceCategory::Mouse => (IconKind::Mouse, cs.primary_container, cs.on_primary_container),
+        DeviceCategory::Keyboard => (IconKind::Keyboard, cs.secondary_container, cs.on_secondary_container),
+        DeviceCategory::Gamepad => (IconKind::Controller, cs.tertiary_container, cs.on_tertiary_container),
+        DeviceCategory::Headset => (IconKind::Headset, cs.success_container, cs.on_success_container),
+        _ => (IconKind::Devices, cs.primary_container, cs.on_primary_container),
+    };
+    let well = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 10.0), vec2(60.0, 60.0));
+    ui.painter().rect_filled(well, M3Shape::uniform(M3Shape::LARGE), ic_bg);
+    perry_ui::paint_icon(ui.painter(), well.center(), 30.0, ic, ic_fg);
+
+    let g = ui.painter().layout_no_wrap(u.display_name.clone(), dm.ty.title_medium(), cs.on_surface);
+    let name_clip = Rect::from_min_max(
+        pos2(rect.left() + 12.0, rect.bottom() - 36.0),
+        pos2(rect.right() - 12.0, rect.bottom() - 10.0),
+    );
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(name_clip)).galley(
+        pos2((rect.center().x - g.size().x * 0.5).max(rect.left() + 12.0), rect.bottom() - 34.0),
+        g,
+        cs.on_surface,
+    );
 }
 
 fn paint_device_tile(
@@ -822,6 +957,143 @@ pub fn show_modules_page(
                 }
             }
         });
+
+        // External Services section with per-service device checklists so users can pick
+        // exactly which devices from each installed service stay active in Perry.
+        let active_services: Vec<perry_sdk::ServiceProbeStatus> = ctrl
+            .service_statuses
+            .iter()
+            .filter(|s| {
+                s.state != perry_sdk::ServiceState::NotInstalled
+                    || ctrl.external_endpoints().iter().any(|e| e.backend == s.kind)
+            })
+            .cloned()
+            .collect();
+
+        ui.add_space(dm.section_gap);
+        ui.horizontal(|ui| {
+            m3_section_header(ui, "External Services", cs, dm);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let probing = ctrl.external_probe_running();
+                let lbl = if probing { "Scanning…" } else { "Rescan" };
+                let clicked = ui
+                    .add_enabled_ui(!probing, |ui| {
+                        m3_button(
+                            ui,
+                            lbl,
+                            M3ButtonStyle::Tonal,
+                            M3ButtonSize::Xs,
+                            Some(IconKind::Sync),
+                            None,
+                            cs,
+                            &dm.ty,
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if clicked && !probing {
+                    ctrl.refresh_external_services();
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if active_services.is_empty() {
+            m3_card(ui, cw, 76.0, M3CardStyle::FilledLow, dm.group_outer_radius, dm.card_pad, cs, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("No external services installed yet. Install libratbag, OpenRGB, OpenRazer, or HeadsetControl from Browse Modules.")
+                            .font(dm.ty.body_medium())
+                            .color(cs.on_surface_variant),
+                    );
+                });
+            });
+        } else {
+            let mut service_toggle: Option<(perry_sdk::BackendKind, bool)> = None;
+            let mut ep_toggle: Option<(String, bool)> = None;
+            for st in &active_services {
+                let eps: Vec<perry_sdk::BackendEndpoint> = ctrl
+                    .external_endpoints()
+                    .iter()
+                    .filter(|e| e.backend == st.kind)
+                    .cloned()
+                    .collect();
+                let rows_h = if eps.is_empty() {
+                    28.0
+                } else {
+                    eps.len() as f32 * 30.0
+                };
+                let card_h = dm.card_pad * 2.0 + 44.0 + rows_h;
+                m3_card(ui, cw, card_h, M3CardStyle::FilledLow, dm.group_outer_radius, dm.card_pad, cs, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(st.kind.label())
+                                .font(dm.ty.title_medium())
+                                .color(cs.on_surface),
+                        );
+                        let tone = match st.state {
+                            perry_sdk::ServiceState::Connected => M3BadgeTone::Success,
+                            perry_sdk::ServiceState::Error => M3BadgeTone::Error,
+                            _ => M3BadgeTone::Neutral,
+                        };
+                        m3_badge(ui, st.state.label(), tone, cs, &dm.ty);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut en = ctrl.prefs.services.is_service_enabled(st.kind);
+                            if m3_switch(ui, &mut en, dm.compact, cs).changed() {
+                                service_toggle = Some((st.kind, en));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if eps.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if st.detail.is_empty() {
+                                "No devices detected from this service yet."
+                            } else {
+                                st.detail.as_str()
+                            })
+                            .font(dm.ty.body_small())
+                            .color(cs.on_surface_variant),
+                        );
+                    } else {
+                        for ep in &eps {
+                            let mut checked = ctrl.prefs.services.is_endpoint_enabled(&ep.endpoint_id);
+                            let vid_pid = match (ep.vid, ep.pid) {
+                                (Some(v), Some(p)) => format!(" ({v:04x}:{p:04x})"),
+                                _ => String::new(),
+                            };
+                            let label = format!("{} — {}{}", ep.display_name, ep.category.label(), vid_pid);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    ep_toggle = Some((ep.endpoint_id.clone(), checked));
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(label)
+                                            .font(dm.ty.body_medium())
+                                            .color(cs.on_surface),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            if let Some((kind, en)) = service_toggle {
+                let mut p = ctrl.prefs.clone();
+                p.services.set_service_enabled(kind, en);
+                ctrl.update_preferences(p);
+                ctrl.refresh_external_services();
+            }
+            if let Some((ep_id, checked)) = ep_toggle {
+                let mut p = ctrl.prefs.clone();
+                p.services.set_endpoint_enabled(&ep_id, checked);
+                ctrl.update_preferences(p);
+            }
+        }
     });
 
     action
@@ -1127,7 +1399,30 @@ fn show_module_browser(
         m3_search_bar(ui, &mut state.search_query, "Search mice, keyboards, controllers…", cw, cs, dm);
         ui.add_space(12.0);
 
-        // Dynamic filter chips: show "All" plus ONLY categories present in the catalog.
+        // Combine Perry repository modules with the 4 external-service device catalogues.
+        let mut combined_catalog: Vec<CatalogItem> = state.catalog_items.clone();
+        for svc in perry_sdk::service_catalog_entries() {
+            combined_catalog.push(CatalogItem {
+                id: svc.id.to_string(),
+                source: svc.source,
+                name: svc.name.to_string(),
+                manufacturer: svc.manufacturer.to_string(),
+                version: "service".to_string(),
+                category: svc.category,
+                status: ModuleStatus::Tested,
+                description: svc.description.to_string(),
+                device_range: svc.device_range.to_string(),
+                settings_provided: svc.settings_provided.iter().map(|s| (*s).to_string()).collect(),
+                setup_note: svc.setup_note.to_string(),
+                upstream_url: svc.upstream_url.to_string(),
+                base_url: String::new(),
+                illustration: String::new(),
+                files: Vec::new(),
+                download_url: String::new(),
+            });
+        }
+
+        // Dynamic filter chips: show "All" plus ONLY categories present in the combined catalog.
         let mut present_cats: Vec<DeviceCategory> = Vec::new();
         for cat in [
             DeviceCategory::Mouse,
@@ -1139,7 +1434,7 @@ fn show_module_browser(
             DeviceCategory::Monitor,
             DeviceCategory::Other,
         ] {
-            if state.catalog_items.iter().any(|it| it.category == cat) {
+            if combined_catalog.iter().any(|it| it.category == cat) {
                 present_cats.push(cat);
             }
         }
@@ -1173,14 +1468,14 @@ fn show_module_browser(
         ui.add_space(dm.section_gap);
 
         let q = state.search_query.trim().to_ascii_lowercase();
-        let filtered: Vec<CatalogItem> = state
-            .catalog_items
+        let filtered: Vec<CatalogItem> = combined_catalog
             .iter()
             .filter(|item| {
                 let cat_ok = state.category_filter.is_none_or(|sel| item.category == sel);
                 let q_ok = q.is_empty()
                     || item.name.to_ascii_lowercase().contains(&q)
                     || item.manufacturer.to_ascii_lowercase().contains(&q)
+                    || item.source.label().to_ascii_lowercase().contains(&q)
                     || item.description.to_ascii_lowercase().contains(&q);
                 cat_ok && q_ok
             })
@@ -1227,20 +1522,34 @@ fn show_module_browser(
                 let pad = 16.0;
                 let inner_clip = ui.clip_rect().intersect(cr);
 
-                // Top-left status badge
+                // Top-left status + source badges (shows where each device catalogue comes from)
                 let badge_rect = Rect::from_min_size(pos2(cr.left() + pad, cr.top() + pad), vec2(tw - pad * 2.0, 24.0));
                 let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(badge_rect).layout(Layout::left_to_right(Align::Center)));
                 bui.set_clip_rect(inner_clip);
-                m3_badge(&mut bui, st_lbl, st_tone, cs, &dm.ty);
+                let (src_lbl, src_tone) = source_badge_label(item.source);
+                m3_badge(&mut bui, src_lbl, src_tone, cs, &dm.ty);
+                bui.add_space(6.0);
+                if item.source == perry_sdk::BackendKind::LuauModule {
+                    m3_badge(&mut bui, st_lbl, st_tone, cs, &dm.ty);
+                } else if let Some(svc_st) = ctrl.service_statuses.iter().find(|s| s.kind == item.source) {
+                    if svc_st.state != perry_sdk::ServiceState::NotInstalled {
+                        let tone = match svc_st.state {
+                            perry_sdk::ServiceState::Connected => M3BadgeTone::Success,
+                            perry_sdk::ServiceState::Error => M3BadgeTone::Error,
+                            _ => M3BadgeTone::Warning,
+                        };
+                        m3_badge(&mut bui, svc_st.state.label(), tone, cs, &dm.ty);
+                    }
+                }
 
                 // Dedicated centered artwork well displaying the module asset image
                 let btn_h = 34.0;
-                let meta_h = 46.0;
+                let meta_h = 62.0;
                 let well_top = cr.top() + pad + 28.0;
-                let well_bottom = cr.bottom() - pad - btn_h - 12.0 - meta_h - 10.0;
+                let well_bottom = cr.bottom() - pad - btn_h - 12.0 - meta_h - 8.0;
                 let well_rect = Rect::from_min_max(
                     pos2(cr.left() + pad, well_top),
-                    pos2(cr.right() - pad, (well_bottom).max(well_top + 88.0)),
+                    pos2(cr.right() - pad, (well_bottom).max(well_top + 72.0)),
                 );
                 ui.painter().rect_filled(well_rect, M3Shape::uniform(M3Shape::SMALL), cs.surface_container);
                 if let Some(ref p) = thumb_path {
@@ -1299,29 +1608,94 @@ fn show_module_browser(
                     )
                     .truncate(),
                 );
+                if !item.description.is_empty() {
+                    mui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&item.description)
+                                .font(dm.ty.label_small())
+                                .color(cs.on_surface_variant),
+                        )
+                        .truncate(),
+                    );
+                }
 
-                // Bottom-anchored Install button — guaranteed unclipped inside the tile
-                let btn_w = (tw - pad * 2.0).min(148.0);
+                // Bottom-anchored action row: Details button + Install/Enable button (unclipped)
+                let details_w = 72.0;
+                let row_gap = 8.0;
+                let action_total_w = (tw - pad * 2.0).min(248.0);
+                let install_w = (action_total_w - details_w - row_gap).max(96.0);
+                let row_left = cr.center().x - (details_w + row_gap + install_w) * 0.5;
+                let details_rect = Rect::from_min_size(
+                    pos2(row_left, cr.bottom() - pad - btn_h),
+                    vec2(details_w, btn_h),
+                );
+                let mut d_ui = ui.new_child(egui::UiBuilder::new().max_rect(details_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                d_ui.set_clip_rect(inner_clip);
+                if m3_button_ex(&mut d_ui, "Details", M3ButtonStyle::Tonal, M3ButtonSize::Sm, None, Some(details_w), true, false, cs, &dm.ty).clicked() {
+                    state.detail_item = Some(item.clone());
+                }
+
+                let btn_w = install_w;
                 let btn_rect = Rect::from_min_size(
-                    pos2(cr.center().x - btn_w * 0.5, cr.bottom() - pad - btn_h),
+                    pos2(details_rect.right() + row_gap, cr.bottom() - pad - btn_h),
                     vec2(btn_w, btn_h),
                 );
                 let mut bt_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
                 bt_ui.set_clip_rect(inner_clip);
-                let is_installing = state.installing_id.as_deref() == Some(item.id.as_str());
-                let can_install = !installed
-                    && state.installing_id.is_none()
-                    && (!item.base_url.is_empty() || !item.download_url.is_empty());
-                let lbl = if installed {
-                    "Installed"
-                } else if is_installing {
-                    "Installing…"
+                if item.source.is_external_service() {
+                    let svc_state = ctrl
+                        .service_statuses
+                        .iter()
+                        .find(|s| s.kind == item.source)
+                        .map(|s| s.state)
+                        .unwrap_or(perry_sdk::ServiceState::NotInstalled);
+                    let is_svc_installing = state.installing_service == Some(item.source);
+                    let svc_installed = !matches!(svc_state, perry_sdk::ServiceState::NotInstalled);
+                    let svc_enabled = ctrl.prefs.services.is_service_enabled(item.source);
+                    let lbl = if is_svc_installing {
+                        "Installing…"
+                    } else if svc_installed && svc_enabled && svc_state == perry_sdk::ServiceState::NotRunning {
+                        "Added · Stopped"
+                    } else if svc_installed && svc_enabled {
+                        "Added"
+                    } else if svc_installed {
+                        "Enable"
+                    } else {
+                        "Install Service"
+                    };
+                    let can_click = state.installing_service.is_none() && !(svc_installed && svc_enabled);
+                    let style = if svc_installed && svc_enabled {
+                        M3ButtonStyle::Outlined
+                    } else {
+                        M3ButtonStyle::Filled
+                    };
+                    if m3_button_ex(&mut bt_ui, lbl, style, M3ButtonSize::Sm, None, Some(btn_w), can_click, false, cs, &dm.ty).clicked() {
+                        if svc_installed {
+                            let mut p = ctrl.prefs.clone();
+                            p.services.set_service_enabled(item.source, true);
+                            ctrl.update_preferences(p);
+                            ctrl.refresh_external_services();
+                            ctrl.toast(format!("Enabled {} — scanning devices…", item.source.label()), false);
+                        } else {
+                            start_service_install(state, item.source);
+                        }
+                    }
                 } else {
-                    "Install"
-                };
-                let style = if installed { M3ButtonStyle::Outlined } else { M3ButtonStyle::Filled };
-                if m3_button_ex(&mut bt_ui, lbl, style, M3ButtonSize::Sm, None, Some(btn_w), can_install, false, cs, &dm.ty).clicked() {
-                    start_catalog_install(ctrl, state, item.clone());
+                    let is_installing = state.installing_id.as_deref() == Some(item.id.as_str());
+                    let can_install = !installed
+                        && state.installing_id.is_none()
+                        && (!item.base_url.is_empty() || !item.download_url.is_empty());
+                    let lbl = if installed {
+                        "Installed"
+                    } else if is_installing {
+                        "Installing…"
+                    } else {
+                        "Install"
+                    };
+                    let style = if installed { M3ButtonStyle::Outlined } else { M3ButtonStyle::Filled };
+                    if m3_button_ex(&mut bt_ui, lbl, style, M3ButtonSize::Sm, None, Some(btn_w), can_install, false, cs, &dm.ty).clicked() {
+                        start_catalog_install(ctrl, state, item.clone());
+                    }
                 }
             }
             if row_end < filtered.len() {
@@ -1329,16 +1703,184 @@ fn show_module_browser(
             }
         }
     });
+
+    // Details modal showing supported device range, settings provided, setup notes & install button.
+    if let Some(detail) = state.detail_item.clone() {
+        let mut close_modal = false;
+        let screen = ui.ctx().content_rect();
+        egui::Area::new(egui::Id::unique("browse_detail_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ui.ctx(), |ui| {
+                let (sr, sresp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(sr, 0.0, egui::Color32::from_black_alpha(150));
+                if sresp.clicked() {
+                    close_modal = true;
+                }
+                let mw = (screen.width() - 48.0).clamp(360.0, 560.0);
+                let mh = (screen.height() - 64.0).clamp(360.0, 520.0);
+                let mr = Rect::from_center_size(screen.center(), vec2(mw, mh));
+                let _ = ui.allocate_rect(mr, Sense::click());
+                ui.painter().rect_filled(mr, M3Shape::uniform(M3Shape::EXTRA_LARGE), cs.surface_container_high);
+                let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(mr.shrink(24.0)).layout(Layout::top_down(Align::LEFT)));
+                mui.set_clip_rect(mr.shrink(16.0));
+
+                mui.horizontal(|ui| {
+                    let (src_lbl, src_tone) = source_badge_label(detail.source);
+                    m3_badge(ui, src_lbl, src_tone, cs, &dm.ty);
+                    ui.add_space(6.0);
+                    m3_badge(ui, detail.category.label(), M3BadgeTone::Neutral, cs, &dm.ty);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if m3_icon_button(ui, IconKind::Close, "Close details", M3ButtonStyle::Text, 32.0, false, cs).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+                mui.add_space(8.0);
+                mui.label(egui::RichText::new(&detail.name).font(dm.ty.headline_small()).color(cs.on_surface));
+                mui.label(egui::RichText::new(&detail.manufacturer).font(dm.ty.body_small()).color(cs.on_surface_variant));
+                mui.add_space(12.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("browse_detail_scroll")
+                    .max_height((mh - 190.0).max(160.0))
+                    .show(&mut mui, |ui| {
+                        if !detail.description.is_empty() {
+                            ui.label(egui::RichText::new(&detail.description).font(dm.ty.body_medium()).color(cs.on_surface));
+                            ui.add_space(10.0);
+                        }
+                        if !detail.device_range.is_empty() {
+                            ui.label(egui::RichText::new("Supported Devices").font(dm.ty.title_small()).color(cs.primary));
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(&detail.device_range).font(dm.ty.body_small()).color(cs.on_surface_variant));
+                            ui.add_space(10.0);
+                        }
+                        if !detail.settings_provided.is_empty() {
+                            ui.label(egui::RichText::new("Settings Provided").font(dm.ty.title_small()).color(cs.primary));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for s in &detail.settings_provided {
+                                    m3_badge(ui, s, M3BadgeTone::Secondary, cs, &dm.ty);
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                        if detail.source.is_external_service() {
+                            if let Ok((pm, args)) = perry_sdk::service_install_command(detail.source) {
+                                ui.label(egui::RichText::new("Install Command").font(dm.ty.title_small()).color(cs.primary));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!("sudo {pm} {}", args.join(" ")))
+                                        .font(dm.ty.mono_small())
+                                        .color(cs.on_surface),
+                                );
+                                ui.add_space(8.0);
+                            }
+                        }
+                        if !detail.setup_note.is_empty() {
+                            ui.label(egui::RichText::new("Setup Notes").font(dm.ty.title_small()).color(cs.primary));
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(&detail.setup_note).font(dm.ty.body_small()).color(cs.on_surface_variant));
+                        }
+                    });
+
+                mui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if detail.source.is_external_service() {
+                                let svc_state = ctrl
+                                    .service_statuses
+                                    .iter()
+                                    .find(|s| s.kind == detail.source)
+                                    .map(|s| s.state)
+                                    .unwrap_or(perry_sdk::ServiceState::NotInstalled);
+                                let is_svc_installing = state.installing_service == Some(detail.source);
+                                let svc_installed = !matches!(svc_state, perry_sdk::ServiceState::NotInstalled);
+                                let svc_enabled = ctrl.prefs.services.is_service_enabled(detail.source);
+                                let lbl = if is_svc_installing {
+                                    "Installing…"
+                                } else if svc_installed && svc_enabled && svc_state == perry_sdk::ServiceState::NotRunning {
+                                    "Added · Stopped"
+                                } else if svc_installed && svc_enabled {
+                                    "Added"
+                                } else if svc_installed {
+                                    "Enable"
+                                } else {
+                                    "Install Service"
+                                };
+                                let can_click = state.installing_service.is_none() && !(svc_installed && svc_enabled);
+                                if m3_button_ex(ui, lbl, M3ButtonStyle::Filled, M3ButtonSize::Sm, None, None, can_click, false, cs, &dm.ty).clicked() {
+                                    if svc_installed {
+                                        let mut p = ctrl.prefs.clone();
+                                        p.services.set_service_enabled(detail.source, true);
+                                        ctrl.update_preferences(p);
+                                        ctrl.refresh_external_services();
+                                    } else {
+                                        start_service_install(state, detail.source);
+                                    }
+                                    close_modal = true;
+                                }
+                            } else {
+                                let installed = ctrl.registry.find_module(&detail.id).is_some();
+                                let can_install = !installed && state.installing_id.is_none() && (!detail.base_url.is_empty() || !detail.download_url.is_empty());
+                                let lbl = if installed { "Installed" } else { "Install" };
+                                if m3_button_ex(ui, lbl, M3ButtonStyle::Filled, M3ButtonSize::Sm, None, None, can_install, false, cs, &dm.ty).clicked() {
+                                    start_catalog_install(ctrl, state, detail.clone());
+                                    close_modal = true;
+                                }
+                            }
+                            if !detail.upstream_url.is_empty() {
+                                ui.add_space(6.0);
+                                if m3_button(ui, "Open Repo", M3ButtonStyle::Text, M3ButtonSize::Sm, Some(IconKind::ExternalLink), None, cs, &dm.ty).clicked() {
+                                    open_url_external(&detail.upstream_url);
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        if close_modal {
+            state.detail_item = None;
+        }
+    }
     None
 }
 
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODULE_FILES: usize = 16;
 
-/// Polls an in-flight catalog module download and installs it safely via `perry-sdk`.
+/// Polls an in-flight catalog module download OR external-service install and completes it safely.
 pub fn poll_catalog_install(ctrl: &mut AppController, state: &mut ModulesUiState) -> bool {
+    let mut dirty = false;
+    if let Some(rx) = &state.service_install_rx {
+        match rx.try_recv() {
+            Ok(Ok((kind, msg))) => {
+                state.installing_service = None;
+                state.service_install_rx = None;
+                let mut p = ctrl.prefs.clone();
+                p.services.set_service_enabled(kind, true);
+                ctrl.update_preferences(p);
+                ctrl.refresh_external_services();
+                ctrl.toast(msg, false);
+                dirty = true;
+            }
+            Ok(Err(msg)) => {
+                state.installing_service = None;
+                state.service_install_rx = None;
+                ctrl.toast(msg, true);
+                dirty = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.installing_service = None;
+                state.service_install_rx = None;
+                dirty = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
     let Some(rx) = &state.install_rx else {
-        return false;
+        return dirty;
     };
     match rx.try_recv() {
         Ok(Ok((_name, tmp_dir))) => {
@@ -1359,8 +1901,18 @@ pub fn poll_catalog_install(ctrl: &mut AppController, state: &mut ModulesUiState
             ctrl.toast("Module download cancelled unexpectedly.", true);
             true
         }
-        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => dirty,
     }
+}
+
+fn start_service_install(state: &mut ModulesUiState, kind: perry_sdk::BackendKind) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.installing_service = Some(kind);
+    state.service_install_rx = Some(rx);
+    std::thread::spawn(move || {
+        let res = perry_sdk::install_external_service(kind).map(|msg| (kind, msg));
+        let _ = tx.send(res);
+    });
 }
 
 /// Downloads a catalog module's files over HTTPS into a tempdir for sandbox validation and install.
@@ -1548,12 +2100,17 @@ pub fn fetch_catalog(ctrl: &mut AppController, state: &mut ModulesUiState) {
                         .unwrap_or_default();
                     Some(CatalogItem {
                         id,
+                        source: perry_sdk::BackendKind::LuauModule,
                         name,
                         manufacturer: v.get("manufacturer").and_then(Value::as_str).unwrap_or("").to_string(),
                         version: v.get("version").and_then(Value::as_str).unwrap_or("1.0.0").to_string(),
                         category: v.get("category").and_then(Value::as_str).map(DeviceCategory::parse_lossy).unwrap_or(DeviceCategory::Other),
                         status: v.get("status").and_then(Value::as_str).map(ModuleStatus::parse_lossy).unwrap_or(ModuleStatus::Untested),
                         description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                        device_range: String::new(),
+                        settings_provided: Vec::new(),
+                        setup_note: String::new(),
+                        upstream_url: String::new(),
                         base_url,
                         illustration,
                         files,
@@ -1943,6 +2500,124 @@ pub fn show_settings_page(
                 }
             },
         );
+
+        ui.add_space(dm.section_gap);
+
+        // OPTIONAL EXTERNAL SERVICES & MERGING
+        m3_section_header(ui, "External Services", cs, dm);
+        let svc_count = ctrl.service_statuses.len();
+        let mut merge_same = ctrl.prefs.services.merge_same_devices;
+        m3_grouped_row(
+            ui,
+            cw,
+            GroupPosition::First,
+            Some(IconKind::Layers),
+            Some((cs.primary_container, cs.on_primary_container)),
+            "Merge same devices across services",
+            Some("Combines controls & lighting by serial or unique USB VID:PID; identical duplicates stay separate"),
+            false,
+            cs,
+            dm,
+            |ui| {
+                if m3_switch(ui, &mut merge_same, dm.compact, cs).changed()
+                    && merge_same != ctrl.prefs.services.merge_same_devices
+                {
+                    let mut p = ctrl.prefs.clone();
+                    p.services.merge_same_devices = merge_same;
+                    ctrl.update_preferences(p);
+                }
+            },
+        );
+        ui.add_space(dm.group_item_gap);
+
+        let statuses_snapshot = ctrl.service_statuses.clone();
+        let mut toggle_change: Option<(perry_sdk::BackendKind, bool)> = None;
+        for (idx, st) in statuses_snapshot.iter().enumerate() {
+            let pos = if idx + 1 == svc_count {
+                GroupPosition::Last
+            } else {
+                GroupPosition::Middle
+            };
+            let badge_bg = match st.state {
+                perry_sdk::ServiceState::Connected => cs.primary_container,
+                perry_sdk::ServiceState::Error => cs.error_container,
+                _ => cs.surface_container_highest,
+            };
+            let badge_fg = match st.state {
+                perry_sdk::ServiceState::Connected => cs.on_primary_container,
+                perry_sdk::ServiceState::Error => cs.on_error_container,
+                _ => cs.on_surface_variant,
+            };
+            let sub = if st.detail.is_empty() {
+                st.kind.description().to_string()
+            } else {
+                format!("{} · {}", st.state.label(), st.detail)
+            };
+            let mut enabled = ctrl.prefs.services.is_service_enabled(st.kind);
+            m3_grouped_row(
+                ui,
+                cw,
+                pos,
+                Some(IconKind::Settings),
+                Some((badge_bg, badge_fg)),
+                st.kind.label(),
+                Some(&sub),
+                false,
+                cs,
+                dm,
+                |ui| {
+                    if m3_switch(ui, &mut enabled, dm.compact, cs).changed() {
+                        toggle_change = Some((st.kind, enabled));
+                    }
+                },
+            );
+            if idx + 1 != svc_count {
+                ui.add_space(dm.group_item_gap);
+            }
+        }
+        if let Some((kind, en)) = toggle_change {
+            let mut p = ctrl.prefs.clone();
+            p.services.set_service_enabled(kind, en);
+            ctrl.update_preferences(p);
+            ctrl.refresh_external_services();
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let probing = ctrl.external_probe_running();
+            let lbl = if probing {
+                "Scanning services…"
+            } else {
+                "Rescan Services"
+            };
+            let clicked = ui
+                .add_enabled_ui(!probing, |ui| {
+                    m3_button(
+                        ui,
+                        lbl,
+                        M3ButtonStyle::Tonal,
+                        M3ButtonSize::Xs,
+                        Some(IconKind::Sync),
+                        None,
+                        cs,
+                        &dm.ty,
+                    )
+                    .clicked()
+                })
+                .inner;
+            if clicked && !probing {
+                ctrl.refresh_external_services();
+            }
+            let unified_count = ctrl.unified_devices().len();
+            let ext_count = ctrl.external_endpoints().len();
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{unified_count} unified device(s) · {ext_count} external endpoint(s)"
+                ))
+                .font(dm.ty.body_small())
+                .color(cs.on_surface_variant),
+            );
+        });
 
         ui.add_space(dm.section_gap);
 

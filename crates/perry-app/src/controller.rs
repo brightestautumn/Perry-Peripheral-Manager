@@ -1,12 +1,13 @@
 use crate::module_worker::{DeviceSnapshot, ModuleWorkerHandle, WorkerEvent};
 use perry_sdk::{
-    AnchorPoint, AppPreferences, ApplyMode, BrokeredLuauDevice, ConnectionStatus,
-    ControlBindingState, ControlsDescriptor, DeviceCategory, DeviceConnectionInfo,
-    DiagnosticReport, DiscoveredHidDevice, HostRuleSet, LightingDescriptor, MacroDef,
-    ModuleCapabilities, ModuleManifest, ModuleRegistry, ModuleSavedData, PerfControlType,
-    PerfSectionSpec, PerryProfile, PerryStorage, ProfileStorageKind, UdevHotplugMonitor,
-    default_host_rules_path, discover_hid_devices, log_info, log_warn, open_hid_transport,
-    sanitize_host_rules, save_host_rules,
+    AnchorPoint, AppPreferences, ApplyMode, BackendEndpoint, BackendKind, BrokeredLuauDevice,
+    CapabilityDomain, ConnectionStatus, ControlBindingState, ControlsDescriptor, DeviceCategory,
+    DeviceConnectionInfo, DiagnosticReport, DiscoveredHidDevice, ExternalProbeResult, HostRuleSet,
+    LightingDescriptor, MacroDef, ModuleCapabilities, ModuleManifest, ModuleRegistry,
+    ModuleSavedData, ModuleStatus, PerfControlType, PerfSectionSpec, PerryProfile, PerryStorage,
+    ProfileStorageKind, ServiceProbeStatus, ServiceState, UdevHotplugMonitor, UnifiedDevice,
+    default_host_rules_path, discover_hid_devices, log_info, log_warn, merge_endpoints,
+    open_hid_transport, probe_external_services, sanitize_host_rules, save_host_rules,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -35,7 +36,14 @@ pub struct AppController {
     pub macros: Vec<MacroDef>,
     attached_hid: Vec<DiscoveredHidDevice>,
     hotplug_rx: Option<Receiver<()>>,
+    external_probe_rx: Option<Receiver<ExternalProbeResult>>,
+    ext_write_rx: Option<Receiver<(String, bool, bool)>>, // (message, is_error, show_toast)
+    ext_pull_rx: Option<Receiver<Result<Value, String>>>,
+    pub service_statuses: Vec<ServiceProbeStatus>,
+    external_endpoints: Vec<BackendEndpoint>,
 
+    active_unified_id: Option<String>,
+    active_unified: Option<UnifiedDevice>,
     active_module_id: Option<String>,
     active_manifest: Option<ModuleManifest>,
     active_simulate: bool,
@@ -102,6 +110,27 @@ impl AppController {
             ),
         );
 
+        let initial_service_statuses = BackendKind::EXTERNAL_SERVICES
+            .iter()
+            .map(|&k| {
+                let en = prefs.services.is_service_enabled(k);
+                ServiceProbeStatus::new(
+                    k,
+                    en,
+                    if en {
+                        ServiceState::NotRunning
+                    } else {
+                        ServiceState::Disabled
+                    },
+                    if en {
+                        "Checking…"
+                    } else {
+                        "Disabled in Settings"
+                    },
+                )
+            })
+            .collect();
+
         let mut c = Self {
             global_simulate,
             storage,
@@ -110,6 +139,13 @@ impl AppController {
             macros,
             attached_hid: Vec::new(),
             hotplug_rx: Some(rx),
+            external_probe_rx: None,
+            ext_write_rx: None,
+            ext_pull_rx: None,
+            service_statuses: initial_service_statuses,
+            external_endpoints: Vec::new(),
+            active_unified_id: None,
+            active_unified: None,
             active_module_id: None,
             active_manifest: None,
             active_simulate: false,
@@ -133,6 +169,7 @@ impl AppController {
             last_toast: None,
         };
         c.rescan_modules_and_devices();
+        c.refresh_external_services();
         c
     }
 
@@ -156,8 +193,70 @@ impl AppController {
             }
             if saw {
                 self.rescan_modules_and_devices();
+                self.refresh_external_services();
                 changed = true;
             }
+        }
+
+        // Drain completed background external-service probe (non-blocking).
+        let mut finished_probe = None;
+        if let Some(rx) = &self.external_probe_rx {
+            if let Ok(res) = rx.try_recv() {
+                finished_probe = Some(res);
+            }
+        }
+        if let Some(res) = finished_probe {
+            self.service_statuses = res.statuses;
+            self.external_endpoints = res.endpoints;
+            self.external_probe_rx = None;
+            self.sync_active_unified_snapshot();
+            changed = true;
+        }
+
+        // Drain async external service write & pull results.
+        let mut ext_write_done = None;
+        if let Some(rx) = &self.ext_write_rx {
+            if let Ok(msg) = rx.try_recv() {
+                ext_write_done = Some(msg);
+            }
+        }
+        if let Some((msg, is_err, show_toast)) = ext_write_done {
+            self.ext_write_rx = None;
+            if show_toast || is_err {
+                self.toast(msg, is_err);
+            }
+            if !is_err {
+                self.dirty = false;
+            }
+            changed = true;
+        }
+
+        let mut ext_pull_done = None;
+        if let Some(rx) = &self.ext_pull_rx {
+            if let Ok(res) = rx.try_recv() {
+                ext_pull_done = Some(res);
+            }
+        }
+        if let Some(res) = ext_pull_done {
+            self.ext_pull_rx = None;
+            match res {
+                Ok(patch) => {
+                    if let (Some(dst), Some(obj)) = (
+                        self.active_state_mut().and_then(Value::as_object_mut),
+                        patch.as_object(),
+                    ) {
+                        for (k, v) in obj {
+                            if k != "_pulled" {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        let _ = self.storage.save_module_data(&self.active_data);
+                    }
+                    self.toast("Synced state from external service", false);
+                }
+                Err(e) => self.toast(format!("External service pull failed: {e}"), true),
+            }
+            changed = true;
         }
 
         // Drain all completed module events without blocking the UI thread.
@@ -233,6 +332,10 @@ impl AppController {
                     if p.module_state.as_object().is_none_or(|m| m.is_empty()) {
                         p.module_state = snap.default_state.clone();
                     }
+                }
+                let mut snap = snap;
+                if let Some(ref u) = self.active_unified {
+                    crate::unified_backend::apply_external_overlays(&mut snap, u);
                 }
                 self.active_conn = snap.conn_info.clone();
                 self.active_data = saved;
@@ -372,7 +475,12 @@ impl AppController {
 
     /// Ensures `egui` wakes up promptly for async worker results or debounced edits.
     pub fn pending_repaint_delay(&self) -> Option<Duration> {
-        if self.opening_workspace || self.worker_busy() {
+        if self.opening_workspace
+            || self.worker_busy()
+            || self.external_probe_rx.is_some()
+            || self.ext_write_rx.is_some()
+            || self.ext_pull_rx.is_some()
+        {
             return Some(Duration::from_millis(32));
         }
         let mut best: Option<Duration> = None;
@@ -419,6 +527,82 @@ impl AppController {
         } else {
             discover_hid_devices(&[])
         };
+    }
+
+    /// Probes all enabled optional external services (HeadsetControl, OpenRGB, libratbag, OpenRazer)
+    /// on a background thread so the UI never blocks.
+    pub fn refresh_external_services(&mut self) {
+        if self.global_simulate {
+            return;
+        }
+        let cfg = self.prefs.services.clone();
+        let (tx, rx) = mpsc::channel();
+        self.external_probe_rx = Some(rx);
+        thread::spawn(move || {
+            let res = probe_external_services(&cfg);
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn external_probe_running(&self) -> bool {
+        self.external_probe_rx.is_some()
+    }
+
+    /// Returns all discovered Luau module + external-service endpoints merged according to
+    /// `self.prefs.services` (auto-merge by serial / unique VID:PID, manual links, splits, and
+    /// per-domain owner overrides).
+    pub fn unified_devices(&self) -> Vec<UnifiedDevice> {
+        let mut all = Vec::new();
+        for card in self.module_cards() {
+            let m = &card.manifest;
+            let first_match = m.matches.first();
+            let mut domains = vec![CapabilityDomain::DeviceInfo];
+            if m.capabilities.controls {
+                domains.push(CapabilityDomain::Controls);
+            }
+            if m.capabilities.lighting {
+                domains.push(CapabilityDomain::Lighting);
+            }
+            if m.capabilities.performance {
+                domains.push(CapabilityDomain::Performance);
+            }
+            if m.capabilities.macros {
+                domains.push(CapabilityDomain::Macros);
+            }
+            if matches!(
+                m.category,
+                DeviceCategory::Headset | DeviceCategory::Speaker | DeviceCategory::Mic
+            ) {
+                domains.push(CapabilityDomain::Audio);
+            }
+            let trusted_luau_tested = m.status == ModuleStatus::Tested;
+            all.push(BackendEndpoint {
+                endpoint_id: format!("luau:{}", m.id),
+                backend: BackendKind::LuauModule,
+                display_name: m.name.clone(),
+                manufacturer: m.manufacturer.clone(),
+                category: m.category,
+                vid: first_match.map(|r| r.vid),
+                pid: first_match.map(|r| r.pid),
+                serial: None,
+                domains,
+                battery_percent: card.battery_percent,
+                charging: false,
+                status: card.status,
+                detail: card.status_text,
+                trusted_luau_tested,
+            });
+        }
+        for ep in &self.external_endpoints {
+            if self.prefs.services.is_endpoint_enabled(&ep.endpoint_id) {
+                all.push(ep.clone());
+            }
+        }
+        merge_endpoints(all, &self.prefs.services)
+    }
+
+    pub fn external_endpoints(&self) -> &[BackendEndpoint] {
+        &self.external_endpoints
     }
 
     pub fn module_cards(&self) -> Vec<ModuleCardInfo> {
@@ -600,8 +784,153 @@ impl AppController {
         format!("{header}\n{}", self.module_crash_logs.join("\n"))
     }
 
+    pub fn active_unified(&self) -> Option<&UnifiedDevice> {
+        self.active_unified.as_ref()
+    }
+
+    pub fn is_active_external_only(&self) -> bool {
+        self.worker.is_none() && self.active_unified.is_some() && !self.opening_workspace
+    }
+
+    /// Re-merges `active_unified` from current endpoints/prefs and refreshes snapshot overlays.
+    pub fn sync_active_unified_snapshot(&mut self) {
+        let Some(uid) = self.active_unified_id.clone() else {
+            return;
+        };
+        let all = self.unified_devices();
+        let found = all
+            .iter()
+            .find(|u| u.id == uid)
+            .or_else(|| {
+                let prev = self.active_unified.as_ref()?;
+                let prev_ids: Vec<&str> = prev.endpoints.iter().map(|e| e.endpoint_id.as_str()).collect();
+                all.iter()
+                    .find(|u| u.endpoints.iter().any(|e| prev_ids.contains(&e.endpoint_id.as_str())))
+            })
+            .cloned();
+        if let Some(u) = found {
+            self.active_unified_id = Some(u.id.clone());
+            self.active_unified = Some(u.clone());
+            if let Some(snap) = self.active_snapshot.as_mut() {
+                if self.worker.is_none() {
+                    let (manifest, ext_snap) = crate::unified_backend::build_external_snapshot(&u);
+                    self.active_manifest = Some(manifest);
+                    self.active_conn = ext_snap.conn_info.clone();
+                    *snap = ext_snap;
+                } else {
+                    crate::unified_backend::apply_external_overlays(snap, &u);
+                }
+            }
+        }
+    }
+
+    pub fn set_active_domain_owner(&mut self, domain: CapabilityDomain, endpoint_id: &str) {
+        let Some(uid) = self.active_unified_id.clone() else {
+            return;
+        };
+        let mut p = self.prefs.clone();
+        p.services.set_domain_owner(&uid, domain, endpoint_id);
+        self.update_preferences(p);
+        self.sync_active_unified_snapshot();
+        if self.worker.is_some() {
+            // If user switched Lighting or Perf back to Luau module, reload snapshot cleanly.
+            if endpoint_id.starts_with("luau:") {
+                self.reload_active_workspace();
+            }
+        }
+        self.toast(format!("{} routed to selected source", domain.label()), false);
+    }
+
+    pub fn split_active_device(&mut self) {
+        let Some(u) = self.active_unified.clone() else {
+            return;
+        };
+        if !u.is_merged {
+            return;
+        }
+        let ids: Vec<String> = u.endpoints.iter().map(|e| e.endpoint_id.clone()).collect();
+        let mut p = self.prefs.clone();
+        p.services.split_endpoints(&ids);
+        self.update_preferences(p);
+        self.toast("Split into separate devices", false);
+        self.close_workspace();
+    }
+
+    pub fn link_active_device_with(&mut self, other_unified_id: &str) {
+        let Some(cur) = self.active_unified.clone() else {
+            return;
+        };
+        let all = self.unified_devices();
+        let Some(other) = all.iter().find(|u| u.id == other_unified_id) else {
+            return;
+        };
+        let Some(ep_a) = cur.endpoints.first() else {
+            return;
+        };
+        let Some(ep_b) = other.endpoints.first() else {
+            return;
+        };
+        let mut p = self.prefs.clone();
+        p.services.link_endpoints(&ep_a.endpoint_id, &ep_b.endpoint_id);
+        self.update_preferences(p);
+        self.sync_active_unified_snapshot();
+        self.toast(format!("Linked with {}", other.display_name), false);
+    }
+
+    /// Opens either a Luau-backed unified device OR a pure external-service unified device.
+    pub fn open_unified_workspace(&mut self, unified_id: &str, simulate: bool) -> bool {
+        let Some(u) = self.unified_devices().into_iter().find(|d| d.id == unified_id) else {
+            self.toast("Device not found", true);
+            return false;
+        };
+        // If this unified device includes a Luau module, open the normal sandboxed worker
+        // and attach the unified routing table on top.
+        if let Some(luau_ep) = u.endpoints.iter().find(|e| e.backend == BackendKind::LuauModule) {
+            let mod_id = luau_ep
+                .endpoint_id
+                .strip_prefix("luau:")
+                .unwrap_or(&luau_ep.endpoint_id)
+                .to_string();
+            self.active_unified_id = Some(u.id.clone());
+            self.active_unified = Some(u);
+            if self.open_module_workspace(&mod_id, simulate) {
+                return true;
+            }
+            self.active_unified_id = None;
+            self.active_unified = None;
+            return false;
+        }
+
+        // Pure external-service device: synthesize native DeviceSnapshot with no Luau worker.
+        self.close_workspace();
+        let (manifest, snap) = crate::unified_backend::build_external_snapshot(&u);
+        let saved = self
+            .storage
+            .load_module_data(&manifest.id, snap.category, &snap.default_state);
+        self.active_unified_id = Some(u.id.clone());
+        self.active_unified = Some(u.clone());
+        self.active_module_id = Some(manifest.id.clone());
+        self.active_manifest = Some(manifest);
+        self.active_conn = snap.conn_info.clone();
+        self.active_data = saved;
+        self.active_snapshot = Some(snap);
+        self.cached_bindings.clear();
+        self.active_simulate = false;
+        self.opening_workspace = false;
+        self.module_crashed = false;
+        self.module_error = None;
+        self.dirty = false;
+
+        // Pull fresh live values asynchronously from attached external services.
+        self.pull_state_from_device();
+        true
+    }
+
     pub fn reload_active_workspace(&mut self) {
-        if let Some(id) = self.active_module_id.clone() {
+        if let Some(uid) = self.active_unified_id.clone() {
+            let sim = self.active_simulate;
+            self.open_unified_workspace(&uid, sim);
+        } else if let Some(id) = self.active_module_id.clone() {
             let sim = self.active_simulate;
             self.open_module_workspace(&id, sim);
         }
@@ -613,6 +942,8 @@ impl AppController {
         }
         self.active_snapshot = None;
         self.cached_bindings.clear();
+        self.active_unified_id = None;
+        self.active_unified = None;
         self.active_module_id = None;
         self.active_manifest = None;
         self.opening_workspace = false;
@@ -785,6 +1116,30 @@ impl AppController {
         self.live_push_pending = false;
         self.last_live_push = Some(Instant::now());
         let st = self.active_state().clone();
+        if let Some(u) = self.active_unified.clone() {
+            if let Some(owner) = u.owner_for(CapabilityDomain::Lighting) {
+                if owner.backend.is_external_service() {
+                    let prefs = self.prefs.services.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.ext_write_rx = Some(rx);
+                    thread::spawn(move || {
+                        if let Some(res) =
+                            crate::unified_backend::dispatch_external_lighting(&u, &st, &prefs)
+                        {
+                            match res {
+                                Ok(msg) => {
+                                    let _ = tx.send((msg, false, false));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send((e, true, true));
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+        }
         if let Some(w) = &self.worker {
             w.send_live_lighting(st);
         }
@@ -794,6 +1149,36 @@ impl AppController {
         self.instant_commit_pending = false;
         self.last_instant_commit = Some(Instant::now());
         let st = self.active_state().clone();
+        if let Some(u) = self.active_unified.clone() {
+            let ext_owns_perf_or_audio = u
+                .owner_for(CapabilityDomain::Performance)
+                .is_some_and(|e| e.backend.is_external_service())
+                || u.owner_for(CapabilityDomain::Audio)
+                    .is_some_and(|e| e.backend.is_external_service());
+            if ext_owns_perf_or_audio {
+                let u_bg = u.clone();
+                let st_bg = st.clone();
+                let (tx, rx) = mpsc::channel();
+                self.ext_write_rx = Some(rx);
+                thread::spawn(move || {
+                    if let Some(res) =
+                        crate::unified_backend::dispatch_external_perf_audio(&u_bg, &st_bg)
+                    {
+                        match res {
+                            Ok(msg) => {
+                                let _ = tx.send((msg, false, false));
+                            }
+                            Err(e) => {
+                                let _ = tx.send((e, true, true));
+                            }
+                        }
+                    }
+                });
+                if self.worker.is_none() {
+                    return;
+                }
+            }
+        }
         if let Some(w) = &self.worker {
             w.send_commit(st, ApplyMode::Commit, false);
         }
@@ -801,9 +1186,49 @@ impl AppController {
 
     pub fn apply_active_profile(&mut self) {
         let st = self.active_state().clone();
+        if let Some(u) = self.active_unified.clone() {
+            let has_ext = u.endpoints.iter().any(|e| e.backend.is_external_service());
+            if has_ext {
+                let prefs = self.prefs.services.clone();
+                let st_bg = st.clone();
+                let (tx, rx) = mpsc::channel();
+                self.ext_write_rx = Some(rx);
+                thread::spawn(move || {
+                    let mut msgs = Vec::new();
+                    if let Some(res) =
+                        crate::unified_backend::dispatch_external_lighting(&u, &st_bg, &prefs)
+                    {
+                        match res {
+                            Ok(m) => msgs.push(m),
+                            Err(e) => {
+                                let _ = tx.send((e, true, true));
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(res) =
+                        crate::unified_backend::dispatch_external_perf_audio(&u, &st_bg)
+                    {
+                        match res {
+                            Ok(m) => msgs.push(m),
+                            Err(e) => {
+                                let _ = tx.send((e, true, true));
+                                return;
+                            }
+                        }
+                    }
+                    if !msgs.is_empty() {
+                        let _ = tx.send((msgs.join(" · "), false, true));
+                    }
+                });
+                if self.worker.is_none() {
+                    return;
+                }
+            }
+        }
         if let Some(w) = &self.worker {
             w.send_commit(st, ApplyMode::Commit, true);
-        } else {
+        } else if self.active_unified.is_none() {
             self.toast("Module is not running — reload to apply", true);
         }
     }
@@ -813,6 +1238,12 @@ impl AppController {
         if let Some(w) = &self.worker {
             w.send_pull_state(cur);
             self.toast("Pulling live state…", false);
+        } else if let Some(u) = self.active_unified.clone() {
+            let (tx, rx) = mpsc::channel();
+            self.ext_pull_rx = Some(rx);
+            thread::spawn(move || {
+                let _ = tx.send(crate::unified_backend::pull_external_state(&u));
+            });
         } else {
             self.toast("Module is not running — reload first", true);
         }
@@ -822,6 +1253,29 @@ impl AppController {
         let cur = self.active_state().clone();
         if let Some(w) = &self.worker {
             w.send_run_diagnostics(cur);
+        } else if let Some(u) = &self.active_unified {
+            let sources: Vec<String> = u
+                .endpoints
+                .iter()
+                .map(|ep| format!("{} ({})", ep.backend.label(), ep.detail))
+                .collect();
+            let routing: Vec<String> = u
+                .domain_owners
+                .iter()
+                .filter_map(|(dom, oid)| {
+                    u.endpoints
+                        .iter()
+                        .find(|e| &e.endpoint_id == oid)
+                        .map(|ep| format!("{}: {}", dom.label(), ep.backend.label()))
+                })
+                .collect();
+            self.pending_diag_report = Some(DiagnosticReport {
+                ok: true,
+                in_sync: true,
+                summary: format!("{} active via {}", u.display_name, u.source_badges().iter().map(|b| b.label()).collect::<Vec<_>>().join(" + ")),
+                divergence_items: routing,
+                packet_log: sources.join("\n"),
+            });
         } else {
             self.pending_diag_report = Some(DiagnosticReport {
                 ok: false,
