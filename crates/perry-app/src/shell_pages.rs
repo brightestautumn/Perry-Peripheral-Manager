@@ -76,6 +76,9 @@ pub struct ModulesUiState {
     install_rx: Option<std::sync::mpsc::Receiver<Result<(String, tempfile::TempDir), String>>>,
     pub installing_service: Option<perry_sdk::BackendKind>,
     service_install_rx: Option<std::sync::mpsc::Receiver<Result<(perry_sdk::BackendKind, String), String>>>,
+    pub uninstalling_service: Option<perry_sdk::BackendKind>,
+    service_uninstall_rx: Option<std::sync::mpsc::Receiver<Result<(perry_sdk::BackendKind, String), String>>>,
+    pub confirm_uninstall_service: Option<perry_sdk::BackendKind>,
     pub detail_item: Option<CatalogItem>,
     thumb_paths: HashMap<String, String>,
     thumb_inflight: std::collections::HashSet<String>,
@@ -1043,6 +1046,26 @@ pub fn show_modules_page(
                             if m3_switch(ui, &mut en, dm.compact, cs).changed() {
                                 service_toggle = Some((st.kind, en));
                             }
+                            ui.add_space(6.0);
+                            let busy = state.installing_service.is_some()
+                                || state.uninstalling_service.is_some();
+                            let uninst_clicked = ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    m3_icon_button(
+                                        ui,
+                                        IconKind::Delete,
+                                        "Uninstall service",
+                                        M3ButtonStyle::ErrorTonal,
+                                        28.0,
+                                        false,
+                                        cs,
+                                    )
+                                    .clicked()
+                                })
+                                .inner;
+                            if uninst_clicked {
+                                state.confirm_uninstall_service = Some(st.kind);
+                            }
                         });
                     });
                     ui.add_space(6.0);
@@ -1096,6 +1119,7 @@ pub fn show_modules_page(
         }
     });
 
+    render_confirm_uninstall_service_modal(ui.ctx(), state, cs, dm);
     action
 }
 
@@ -1544,12 +1568,12 @@ fn show_module_browser(
 
                 // Dedicated centered artwork well displaying the module asset image
                 let btn_h = 34.0;
-                let meta_h = 62.0;
+                let meta_h = 78.0;
                 let well_top = cr.top() + pad + 28.0;
-                let well_bottom = cr.bottom() - pad - btn_h - 12.0 - meta_h - 8.0;
+                let well_bottom = cr.bottom() - pad - btn_h - 14.0 - meta_h - 8.0;
                 let well_rect = Rect::from_min_max(
                     pos2(cr.left() + pad, well_top),
-                    pos2(cr.right() - pad, (well_bottom).max(well_top + 72.0)),
+                    pos2(cr.right() - pad, (well_bottom).max(well_top + 64.0)),
                 );
                 ui.painter().rect_filled(well_rect, M3Shape::uniform(M3Shape::SMALL), cs.surface_container);
                 if let Some(ref p) = thumb_path {
@@ -1600,15 +1624,21 @@ fn show_module_browser(
                     )
                     .truncate(),
                 );
+                let meta_line = if item.source.is_external_service() {
+                    format!("{} · External Service", item.manufacturer)
+                } else {
+                    format!("{} · v{}", item.manufacturer, item.version)
+                };
                 mui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("{} · v{}", item.manufacturer, item.version))
+                        egui::RichText::new(meta_line)
                             .font(dm.ty.body_small())
                             .color(cs.on_surface_variant),
                     )
                     .truncate(),
                 );
                 if !item.description.is_empty() {
+                    mui.add_space(2.0);
                     mui.add(
                         egui::Label::new(
                             egui::RichText::new(&item.description)
@@ -1821,6 +1851,33 @@ fn show_module_browser(
                                     }
                                     close_modal = true;
                                 }
+                                if svc_installed {
+                                    ui.add_space(6.0);
+                                    let busy = state.installing_service.is_some()
+                                        || state.uninstalling_service.is_some();
+                                    let u_lbl = if state.uninstalling_service == Some(detail.source) {
+                                        "Uninstalling…"
+                                    } else {
+                                        "Uninstall"
+                                    };
+                                    if m3_button_ex(
+                                        ui,
+                                        u_lbl,
+                                        M3ButtonStyle::ErrorTonal,
+                                        M3ButtonSize::Sm,
+                                        Some(IconKind::Delete),
+                                        None,
+                                        !busy,
+                                        false,
+                                        cs,
+                                        &dm.ty,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.confirm_uninstall_service = Some(detail.source);
+                                        close_modal = true;
+                                    }
+                                }
                             } else {
                                 let installed = ctrl.registry.find_module(&detail.id).is_some();
                                 let can_install = !installed && state.installing_id.is_none() && (!detail.base_url.is_empty() || !detail.download_url.is_empty());
@@ -1844,7 +1901,109 @@ fn show_module_browser(
             state.detail_item = None;
         }
     }
+    render_confirm_uninstall_service_modal(ui.ctx(), state, cs, dm);
     None
+}
+
+fn render_confirm_uninstall_service_modal(
+    ctx: &egui::Context,
+    state: &mut ModulesUiState,
+    cs: &ColorScheme,
+    dm: &M3Density,
+) {
+    let Some(kind) = state.confirm_uninstall_service else {
+        return;
+    };
+    let mut dismiss = false;
+    let mut do_uninstall = false;
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("confirm_uninstall_service_modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (sr, sresp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(sr, 0.0, egui::Color32::from_black_alpha(150));
+            if sresp.clicked() {
+                dismiss = true;
+            }
+            let mw = (screen.width() - 48.0).clamp(340.0, 480.0);
+            let mh = 216.0;
+            let mr = Rect::from_center_size(screen.center(), vec2(mw, mh));
+            let _ = ui.allocate_rect(mr, Sense::click());
+            ui.painter().rect_filled(
+                mr,
+                M3Shape::uniform(M3Shape::EXTRA_LARGE),
+                cs.surface_container_high,
+            );
+            let mut mui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mr.shrink(24.0))
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            mui.label(
+                egui::RichText::new(format!("Uninstall {}?", kind.label()))
+                    .font(dm.ty.headline_small())
+                    .color(cs.on_surface),
+            );
+            mui.add_space(8.0);
+            mui.label(
+                egui::RichText::new(
+                    "Perry will run your system package manager via pkexec to remove this service package.",
+                )
+                .font(dm.ty.body_medium())
+                .color(cs.on_surface_variant),
+            );
+            if let Ok((pm, args)) = perry_sdk::service_uninstall_command(kind) {
+                mui.add_space(8.0);
+                mui.label(
+                    egui::RichText::new(format!("sudo {pm} {}", args.join(" ")))
+                        .font(dm.ty.mono_small())
+                        .color(cs.on_surface),
+                );
+            }
+            mui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if m3_button(
+                            ui,
+                            "Uninstall",
+                            M3ButtonStyle::ErrorTonal,
+                            M3ButtonSize::Sm,
+                            Some(IconKind::Delete),
+                            None,
+                            cs,
+                            &dm.ty,
+                        )
+                        .clicked()
+                        {
+                            do_uninstall = true;
+                        }
+                        ui.add_space(6.0);
+                        if m3_button(
+                            ui,
+                            "Cancel",
+                            M3ButtonStyle::Text,
+                            M3ButtonSize::Sm,
+                            None,
+                            None,
+                            cs,
+                            &dm.ty,
+                        )
+                        .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        });
+    if do_uninstall {
+        state.confirm_uninstall_service = None;
+        start_service_uninstall(state, kind);
+    } else if dismiss {
+        state.confirm_uninstall_service = None;
+    }
 }
 
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
@@ -1874,6 +2033,32 @@ pub fn poll_catalog_install(ctrl: &mut AppController, state: &mut ModulesUiState
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 state.installing_service = None;
                 state.service_install_rx = None;
+                dirty = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if let Some(rx) = &state.service_uninstall_rx {
+        match rx.try_recv() {
+            Ok(Ok((kind, msg))) => {
+                state.uninstalling_service = None;
+                state.service_uninstall_rx = None;
+                let mut p = ctrl.prefs.clone();
+                p.services.set_service_enabled(kind, false);
+                ctrl.update_preferences(p);
+                ctrl.refresh_external_services();
+                ctrl.toast(msg, false);
+                dirty = true;
+            }
+            Ok(Err(msg)) => {
+                state.uninstalling_service = None;
+                state.service_uninstall_rx = None;
+                ctrl.toast(msg, true);
+                dirty = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.uninstalling_service = None;
+                state.service_uninstall_rx = None;
                 dirty = true;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1911,6 +2096,16 @@ fn start_service_install(state: &mut ModulesUiState, kind: perry_sdk::BackendKin
     state.service_install_rx = Some(rx);
     std::thread::spawn(move || {
         let res = perry_sdk::install_external_service(kind).map(|msg| (kind, msg));
+        let _ = tx.send(res);
+    });
+}
+
+fn start_service_uninstall(state: &mut ModulesUiState, kind: perry_sdk::BackendKind) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.uninstalling_service = Some(kind);
+    state.service_uninstall_rx = Some(rx);
+    std::thread::spawn(move || {
+        let res = perry_sdk::uninstall_external_service(kind).map(|msg| (kind, msg));
         let _ = tx.send(res);
     });
 }

@@ -657,52 +657,90 @@ fn which_exists(bin: &str) -> bool {
     is_binary_installed(bin)
 }
 
+pub fn service_package_name(kind: BackendKind) -> Result<&'static str, String> {
+    if which_exists("pacman") {
+        match kind {
+            BackendKind::Libratbag => Ok("libratbag"),
+            BackendKind::OpenRgb => Ok("openrgb"),
+            BackendKind::OpenRazer => Ok("openrazer-daemon"),
+            BackendKind::HeadsetControl => Ok("headsetcontrol"),
+            BackendKind::LuauModule => Err("Luau modules uninstall from Modules".into()),
+        }
+    } else if which_exists("apt-get") {
+        match kind {
+            BackendKind::Libratbag => Ok("ratbagd"),
+            BackendKind::OpenRgb => Ok("openrgb"),
+            BackendKind::OpenRazer => Ok("openrazer-meta"),
+            BackendKind::HeadsetControl => Ok("headsetcontrol"),
+            BackendKind::LuauModule => Err("Luau modules uninstall from Modules".into()),
+        }
+    } else if which_exists("dnf") {
+        match kind {
+            BackendKind::Libratbag => Ok("libratbag-ratbagd"),
+            BackendKind::OpenRgb => Ok("openrgb"),
+            BackendKind::OpenRazer => Ok("openrazer-meta"),
+            BackendKind::HeadsetControl => Ok("headsetcontrol"),
+            BackendKind::LuauModule => Err("Luau modules uninstall from Modules".into()),
+        }
+    } else if which_exists("zypper") {
+        match kind {
+            BackendKind::Libratbag => Ok("ratbagd"),
+            BackendKind::OpenRgb => Ok("openrgb"),
+            BackendKind::OpenRazer => Ok("openrazer-meta"),
+            BackendKind::HeadsetControl => Ok("headsetcontrol"),
+            BackendKind::LuauModule => Err("Luau modules uninstall from Modules".into()),
+        }
+    } else {
+        Err(format!(
+            "Could not detect pacman, apt-get, dnf, or zypper. Please manage {} manually.",
+            kind.label()
+        ))
+    }
+}
+
+/// Checks whether an external service binary / D-Bus activation file / Flatpak export exists locally.
+pub fn is_service_installed(kind: BackendKind) -> bool {
+    match kind {
+        BackendKind::LuauModule => true,
+        BackendKind::HeadsetControl => is_binary_installed("headsetcontrol"),
+        BackendKind::OpenRgb => {
+            is_binary_installed("openrgb")
+                || std::path::Path::new("/var/lib/flatpak/exports/bin/org.openrgb.OpenRGB").is_file()
+                || std::env::var_os("HOME")
+                    .map(|h| {
+                        std::path::PathBuf::from(h)
+                            .join(".local/share/flatpak/exports/bin/org.openrgb.OpenRGB")
+                            .is_file()
+                    })
+                    .unwrap_or(false)
+        }
+        BackendKind::Libratbag => {
+            is_binary_installed("ratbagd")
+                || std::path::Path::new(
+                    "/usr/share/dbus-1/system-services/org.freedesktop.ratbag1.service",
+                )
+                .is_file()
+                || std::path::Path::new("/usr/lib/ratbagd").is_file()
+        }
+        BackendKind::OpenRazer => {
+            is_binary_installed("openrazer-daemon")
+                || std::path::Path::new("/usr/share/dbus-1/services/org.razer.service").is_file()
+                || std::path::Path::new("/usr/lib/openrazer/openrazer-daemon").is_file()
+        }
+    }
+}
+
 /// Returns the `(manager_bin, args_vec)` to install an optional external service package
 /// on the detected Linux distribution using safe non-shell `pkexec` invocation.
 pub fn service_install_command(kind: BackendKind) -> Result<(&'static str, Vec<&'static str>), String> {
+    let pkg = service_package_name(kind)?;
     if which_exists("pacman") {
-        let pkg = match kind {
-            BackendKind::Libratbag => "libratbag",
-            BackendKind::OpenRgb => "openrgb",
-            BackendKind::OpenRazer => "openrazer-daemon",
-            BackendKind::HeadsetControl => "headsetcontrol",
-            BackendKind::LuauModule => {
-                return Err("Luau modules install from the Perry catalog".into())
-            }
-        };
         Ok(("pacman", vec!["-S", "--needed", "--noconfirm", pkg]))
     } else if which_exists("apt-get") {
-        let pkg = match kind {
-            BackendKind::Libratbag => "ratbagd",
-            BackendKind::OpenRgb => "openrgb",
-            BackendKind::OpenRazer => "openrazer-meta",
-            BackendKind::HeadsetControl => "headsetcontrol",
-            BackendKind::LuauModule => {
-                return Err("Luau modules install from the Perry catalog".into())
-            }
-        };
         Ok(("apt-get", vec!["install", "-y", pkg]))
     } else if which_exists("dnf") {
-        let pkg = match kind {
-            BackendKind::Libratbag => "libratbag-ratbagd",
-            BackendKind::OpenRgb => "openrgb",
-            BackendKind::OpenRazer => "openrazer-meta",
-            BackendKind::HeadsetControl => "headsetcontrol",
-            BackendKind::LuauModule => {
-                return Err("Luau modules install from the Perry catalog".into())
-            }
-        };
         Ok(("dnf", vec!["install", "-y", pkg]))
     } else if which_exists("zypper") {
-        let pkg = match kind {
-            BackendKind::Libratbag => "ratbagd",
-            BackendKind::OpenRgb => "openrgb",
-            BackendKind::OpenRazer => "openrazer-meta",
-            BackendKind::HeadsetControl => "headsetcontrol",
-            BackendKind::LuauModule => {
-                return Err("Luau modules install from the Perry catalog".into())
-            }
-        };
         Ok(("zypper", vec!["--non-interactive", "install", pkg]))
     } else {
         Err(format!(
@@ -712,30 +750,64 @@ pub fn service_install_command(kind: BackendKind) -> Result<(&'static str, Vec<&
     }
 }
 
-/// Installs an optional external service package using `pkexec` (no shell interpolation).
-pub fn install_external_service(kind: BackendKind) -> Result<String, String> {
-    let (pm, args) = service_install_command(kind)?;
+/// Returns the `(manager_bin, args_vec)` to uninstall an optional external service package
+/// safely via `pkexec` (no shell interpolation, never auto-removes unrelated shared deps).
+pub fn service_uninstall_command(kind: BackendKind) -> Result<(&'static str, Vec<&'static str>), String> {
+    let pkg = service_package_name(kind)?;
+    if which_exists("pacman") {
+        Ok(("pacman", vec!["-R", "--noconfirm", pkg]))
+    } else if which_exists("apt-get") {
+        Ok(("apt-get", vec!["remove", "-y", pkg]))
+    } else if which_exists("dnf") {
+        Ok(("dnf", vec!["remove", "-y", pkg]))
+    } else if which_exists("zypper") {
+        Ok(("zypper", vec!["--non-interactive", "remove", pkg]))
+    } else {
+        Err(format!(
+            "Could not detect pacman, apt-get, dnf, or zypper. Please uninstall {} manually.",
+            kind.label()
+        ))
+    }
+}
+
+fn run_pkexec_pm(kind: BackendKind, verb: &str, pm: &str, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("pkexec")
         .arg(pm)
-        .args(&args)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                "pkexec not found; please install polkit or install the package manually.".into()
+                "pkexec not found; please install polkit or manage the package manually.".into()
             } else {
                 format!("Failed to launch pkexec: {e}")
             }
         })?;
     if out.status.success() {
-        Ok(format!("Installed {} via {pm}", kind.label()))
+        Ok(format!("{verb} {} via {pm}", kind.label()))
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim().lines().last().unwrap_or("Installation cancelled or failed");
-        Err(format!("{} install failed: {msg}", kind.label()))
+        let msg = stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("Operation cancelled or failed");
+        Err(format!("{} {verb} failed: {msg}", kind.label()))
     }
+}
+
+/// Installs an optional external service package using `pkexec` (no shell interpolation).
+pub fn install_external_service(kind: BackendKind) -> Result<String, String> {
+    let (pm, args) = service_install_command(kind)?;
+    run_pkexec_pm(kind, "Installed", pm, &args)
+}
+
+/// Uninstalls an optional external service package using `pkexec` (no shell interpolation).
+pub fn uninstall_external_service(kind: BackendKind) -> Result<String, String> {
+    let (pm, args) = service_uninstall_command(kind)?;
+    run_pkexec_pm(kind, "Uninstalled", pm, &args)
 }
 
 #[cfg(test)]

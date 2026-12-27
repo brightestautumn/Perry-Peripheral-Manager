@@ -4,10 +4,9 @@
 
 use crate::module_worker::DeviceSnapshot;
 use perry_sdk::{
-    BackendKind, CapabilityDomain, ConnectionStatus, DeviceCategory, DeviceConnectionInfo,
-    LightingDescriptor, LightingEffectSpec, LightingZoneSpec, ModuleCapabilities, ModuleManifest,
-    ModuleStatus, PerfControlType, PerfItemSpec, PerfSectionSpec, ServicesPreferences,
-    UnifiedDevice, providers,
+    BackendKind, CapabilityDomain, ConnectionStatus, DeviceConnectionInfo, LightingDescriptor,
+    LightingEffectSpec, LightingZoneSpec, ModuleCapabilities, ModuleManifest, ModuleStatus,
+    PerfControlType, PerfItemSpec, PerfSectionSpec, ServicesPreferences, UnifiedDevice, providers,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -571,7 +570,7 @@ pub fn initial_tab_for_unified(unified: &UnifiedDevice) -> perry_sdk::DeviceTabI
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_sdk::{BackendEndpoint, merge_endpoints};
+    use perry_sdk::{BackendEndpoint, DeviceCategory, merge_endpoints};
 
     #[test]
     fn builds_snapshot_for_merged_ratbag_and_openrgb_device() {

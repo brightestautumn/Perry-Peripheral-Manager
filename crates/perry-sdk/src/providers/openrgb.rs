@@ -132,18 +132,6 @@ fn connect_and_handshake(host: &str, port: u16, timeout: Duration) -> Result<(Tc
     Ok((stream, proto_ver))
 }
 
-fn is_openrgb_installed() -> bool {
-    crate::backends::is_binary_installed("openrgb")
-        || std::path::Path::new("/var/lib/flatpak/exports/bin/org.openrgb.OpenRGB").is_file()
-        || std::env::var_os("HOME")
-            .map(|h| {
-                std::path::PathBuf::from(h)
-                    .join(".local/share/flatpak/exports/bin/org.openrgb.OpenRGB")
-                    .is_file()
-            })
-            .unwrap_or(false)
-}
-
 fn parse_hid_id_from_uevent(uevent: &str) -> (Option<u16>, Option<u16>) {
     // Kernel uevent format: `HID_ID=0003:0000046D:0000C08B`
     for line in uevent.lines() {
@@ -226,7 +214,7 @@ pub fn probe(host: &str, port: u16) -> (ServiceProbeStatus, Vec<BackendEndpoint>
         Ok(res) => res,
         Err(e) => {
             let local_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
-            let (state, detail) = if local_host && !is_openrgb_installed() {
+            let (state, detail) = if local_host && !crate::backends::is_service_installed(BackendKind::OpenRgb) {
                 (ServiceState::NotInstalled, "openrgb not installed".to_string())
             } else {
                 (

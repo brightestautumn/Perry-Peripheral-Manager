@@ -102,26 +102,13 @@ fn parse_vid_pid_from_ratbag_id(model: &str) -> (Option<u16>, Option<u16>) {
     }
 }
 
-fn is_libratbag_installed() -> bool {
-    crate::backends::is_binary_installed("ratbagd")
-        || std::path::Path::new("/usr/share/dbus-1/system-services/org.freedesktop.ratbag1.service")
-            .is_file()
-        || std::path::Path::new("/usr/lib/ratbagd").is_file()
-}
-
-fn is_openrazer_installed() -> bool {
-    crate::backends::is_binary_installed("openrazer-daemon")
-        || std::path::Path::new("/usr/share/dbus-1/services/org.razer.service").is_file()
-        || std::path::Path::new("/usr/lib/openrazer/openrazer-daemon").is_file()
-}
-
 pub fn probe_libratbag() -> (ServiceProbeStatus, Vec<BackendEndpoint>) {
     const SVC: &str = "org.freedesktop.ratbag1";
     const MGR_PATH: &str = "/org/freedesktop/ratbag1";
     const MGR_IFACE: &str = "org.freedesktop.ratbag1.Manager";
     const DEV_IFACE: &str = "org.freedesktop.ratbag1.Device";
 
-    if !is_libratbag_installed() {
+    if !crate::backends::is_service_installed(BackendKind::Libratbag) {
         return (
             ServiceProbeStatus::new(
                 BackendKind::Libratbag,
@@ -228,7 +215,7 @@ pub fn probe_openrazer() -> (ServiceProbeStatus, Vec<BackendEndpoint>) {
     const MGR_IFACE: &str = "razer.devices";
     const MISC_IFACE: &str = "razer.device.misc";
 
-    if !is_openrazer_installed() {
+    if !crate::backends::is_service_installed(BackendKind::OpenRazer) {
         return (
             ServiceProbeStatus::new(
                 BackendKind::OpenRazer,

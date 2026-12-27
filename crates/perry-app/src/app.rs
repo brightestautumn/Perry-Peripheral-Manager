@@ -1050,6 +1050,7 @@ impl PerryApp {
         if poll_catalog_install(&mut self.controller, &mut self.modules_ui)
             || self.modules_ui.installing_id.is_some()
             || self.modules_ui.installing_service.is_some()
+            || self.modules_ui.uninstalling_service.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

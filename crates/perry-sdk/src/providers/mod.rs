@@ -2,12 +2,28 @@ pub mod headsetcontrol;
 pub mod openrgb;
 pub mod dbus_services;
 
-use crate::backends::{BackendEndpoint, BackendKind, ServiceProbeStatus, ServiceState, ServicesPreferences};
+use crate::backends::{
+    BackendEndpoint, BackendKind, ServiceProbeStatus, ServiceState, ServicesPreferences,
+    is_service_installed,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct ExternalProbeResult {
     pub statuses: Vec<ServiceProbeStatus>,
     pub endpoints: Vec<BackendEndpoint>,
+}
+
+fn disabled_status(kind: BackendKind) -> ServiceProbeStatus {
+    if is_service_installed(kind) {
+        ServiceProbeStatus::new(kind, false, ServiceState::Disabled, "Disabled in Settings")
+    } else {
+        ServiceProbeStatus::new(
+            kind,
+            false,
+            ServiceState::NotInstalled,
+            format!("{} not installed", kind.label()),
+        )
+    }
 }
 
 /// Probe all enabled external services (intended to run on a background thread).
@@ -21,12 +37,7 @@ pub fn probe_external_services(prefs: &ServicesPreferences) -> ExternalProbeResu
         statuses.push(st);
         endpoints.append(&mut eps);
     } else {
-        statuses.push(ServiceProbeStatus::new(
-            BackendKind::HeadsetControl,
-            false,
-            ServiceState::Disabled,
-            "Disabled in Settings",
-        ));
+        statuses.push(disabled_status(BackendKind::HeadsetControl));
     }
 
     // 2. OpenRGB (TCP SDK server)
@@ -35,40 +46,25 @@ pub fn probe_external_services(prefs: &ServicesPreferences) -> ExternalProbeResu
         statuses.push(st);
         endpoints.append(&mut eps);
     } else {
-        statuses.push(ServiceProbeStatus::new(
-            BackendKind::OpenRgb,
-            false,
-            ServiceState::Disabled,
-            "Disabled in Settings",
-        ));
+        statuses.push(disabled_status(BackendKind::OpenRgb));
     }
 
-    // 3. libratbag (D-Bus via busctl/gdbus)
+    // 3. libratbag (D-Bus via busctl)
     if prefs.enable_libratbag {
         let (st, mut eps) = dbus_services::probe_libratbag();
         statuses.push(st);
         endpoints.append(&mut eps);
     } else {
-        statuses.push(ServiceProbeStatus::new(
-            BackendKind::Libratbag,
-            false,
-            ServiceState::Disabled,
-            "Disabled in Settings",
-        ));
+        statuses.push(disabled_status(BackendKind::Libratbag));
     }
 
-    // 4. OpenRazer (D-Bus via busctl/gdbus)
+    // 4. OpenRazer (D-Bus via busctl)
     if prefs.enable_openrazer {
         let (st, mut eps) = dbus_services::probe_openrazer();
         statuses.push(st);
         endpoints.append(&mut eps);
     } else {
-        statuses.push(ServiceProbeStatus::new(
-            BackendKind::OpenRazer,
-            false,
-            ServiceState::Disabled,
-            "Disabled in Settings",
-        ));
+        statuses.push(disabled_status(BackendKind::OpenRazer));
     }
 
     ExternalProbeResult {
